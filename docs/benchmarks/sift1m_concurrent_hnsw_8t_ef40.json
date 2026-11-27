@@ -1,5 +1,5 @@
 {
-  "git_commit": "1373688-dirty",
+  "git_commit": "64d9454-dirty",
   "rustc_version": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
   "cpu_model": "Intel(R) Core(TM) i9-14900HX",
   "os": "Windows 11 (26200)",
@@ -13,20 +13,20 @@
     "ef_construction": "200",
     "ef_search": "40"
   },
-  "timestamp": "2026-11-26T03:52:21.408474Z",
+  "timestamp": "2026-11-27T11:02:59.2971148Z",
   "num_vectors": 1000000,
   "num_queries": 10000,
   "dim": 128,
   "k": 10,
-  "recall_at_k": 0.9483399999999721,
-  "recall_tie_aware": 0.9492299999999732,
-  "p50_us": 326.655,
-  "p95_us": 590.335,
-  "p99_us": 798.719,
-  "qps": 17472.926888915372,
+  "recall_at_k": 0.9490099999999713,
+  "recall_tie_aware": 0.9498699999999725,
+  "p50_us": 155.263,
+  "p95_us": 201.087,
+  "p99_us": 260.223,
+  "qps": 40321.05115760902,
   "qps_threads": 8,
-  "build_time_secs": 765.8265211,
-  "single_thread_total_secs": 3.5237654000000003,
-  "index_memory_bytes": 697418616,
-  "peak_rss_bytes": 1878851584
+  "build_time_secs": 362.327622,
+  "single_thread_total_secs": 1.4914830000000001,
+  "index_memory_bytes": 757418592,
+  "peak_rss_bytes": 1938132992
 }

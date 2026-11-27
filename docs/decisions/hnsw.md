@@ -52,30 +52,32 @@ Two options were evaluated:
 
 All storage is **pre-allocated** at construction from `max_elements`:
 
-- **Vector arena** (`Vec<AtomicU32>`, length `max_elements * dim`): stores `f32::to_bits()` values so each slot is a single-word atomic write, keeping 100% safe Rust with no `unsafe`.
+- **Plain `f32` vector arena** (`UnsafeCell<Vec<f32>>`, length `max_elements * dim`): stores plain `f32` values so AVX2/NEON SIMD kernels operate directly on `&[f32]` slices without per-distance copying or `AtomicU32::load` loops.
 - **External ID table** (`Vec<AtomicU64>`): maps internal `u32` node IDs to external `VectorId`.
-- **Layer-0 neighbor array** (`Vec<AtomicU32>`, length `max_elements * M0`): flat, stride `M0 = 2*M`, sentinel `u32::MAX` for empty slots; `Vec<AtomicU16>` per-node counts.
+- **Layer-0 neighbor array** (`Vec<AtomicU32>`, length `max_elements * M0`): flat, stride `M0 = 2*M`, sentinel `u32::MAX` for empty slots.
+- **Cache-line aligned `NodeMeta`** (`#[repr(align(64))]`): co-locates each node's `Mutex<()>`, `l0_count: AtomicU16`, and `published: AtomicU8` in a 64-byte cache line to eliminate false sharing across threads updating adjacent nodes.
 - **Upper layers** (`Vec<OnceLock<UpperLayerStorage>>`): allocated exactly once per node with `OnceLock`, guaranteeing that after initialization the pointer is stable and readers need no lock.
 
 Pre-allocation eliminates any reallocation during inserts, which would otherwise invalidate concurrent reader pointers.
 
+### Publication Protocol & Minimal `unsafe`
+
+1. A writer claims `slot = next_id.fetch_add(1, AcqRel)`.
+2. It copies the vector into `vectors[slot * dim .. (slot + 1) * dim]` (disjoint, unpublished).
+3. It stores `ids[slot]`, `node_levels[slot]`, and `upper_layers[slot]` (if `level > 0`).
+4. It publishes the node with `node_meta[slot].published.store(1, Release)` **before** linking `node_id` into any neighbor list or `entry_point`.
+5. Readers/writers only create `&[f32]` via `std::slice::from_raw_parts` after observing `published.load(Acquire) == 1`. After publication, the vector slice is immutable for the lifetime of the index, guaranteeing zero data races.
+
 ### Synchronization
 
-Three synchronization mechanisms, one per data granularity:
+1. **Per-node `Mutex<()>`** (`NodeMeta::lock`): a writer acquires the lock for a neighbor node before rewriting its neighbor list with `select_neighbors_heuristic`. Writers hold at most one node lock at a time, guaranteeing deadlock freedom.
+2. **Lock-free readers on neighbor lists**: readers load the count with `Acquire`, then read slots with `Relaxed`, skipping `u32::MAX` sentinels.
+3. **Global `RwLock<Option<(u32, usize)>>`** for `entry_point` and `max_level`: write-locked only when a new node's sampled level exceeds the current `max_level` ($O(\log N)$ times total), so it is uncontended.
 
-1. **Per-node `Mutex<()>`** (`node_locks: Vec<Mutex<()>>`): a writer acquires the lock for a neighbor node before rewriting its neighbor list with `select_neighbors_heuristic`. Writers hold at most one node lock at a time (insert order prevents cycles), guaranteeing deadlock freedom.
+### Determinism & Role of `HnswIndex` vs `ConcurrentHnswIndex`
 
-2. **Lock-free readers on neighbor lists**: readers load the count with `Acquire`, then read slots with `Relaxed`, skipping `u32::MAX` sentinels. A reader that observes a stale count or partial write sees a subset of valid neighbors — it may miss edges temporarily added by a concurrent writer, but it never dereferences an invalid node ID.
-
-3. **Global `RwLock<Option<(u32, usize)>>`** for `entry_point` and `max_level`: write-locked only when a new node's sampled level exceeds the current `max_level`, which happens O(log N) times total. All other insert paths take a cheap read lock.
-
-### Safety (100% Safe Rust)
-
-No `unsafe` blocks are used. The key insight is that `AtomicU32` accepts any bit-pattern — including the bits of a partially-constructed `f32` — so writing `f32::to_bits()` atomically is memory-safe and meaningful, since any observed value is either the initial `0.0` or the fully-written float.
-
-### Determinism
-
-The single-threaded `HnswIndex` remains unchanged and fully deterministic. The parallel `ConcurrentHnswIndex` is **non-deterministic** because rayon thread scheduling varies between runs. Tests assert recall within tolerance (`± 0.01`) rather than exact bit-equality.
+- `HnswIndex` remains as the **deterministic reference implementation** for unit/property tests and exact reproducibility.
+- `ConcurrentHnswIndex` is the **production index** for parallel builds and concurrent read/write workloads.
 
 ### Capacity
 
@@ -83,10 +85,12 @@ Inserting beyond `max_elements` returns `IndexError::CapacityExceeded`. Dynamic 
 
 ### Benchmark Results (SIFT1M, M=16, M0=32, ef_construction=200)
 
-| Threads | Build Time | Speedup | Recall@10 (ef=40) | Recall@10 (ef=160) |
-|---------|-----------|---------|-------------------|---------------------|
-| 1       | 3685.74 s | 1.00×   | 0.9661            | 0.9983              |
-| 8       | 765.83 s  | 4.81×   | 0.9663            | 0.9982              |
-| 32      | 588.05 s  | 6.27×   | 0.9658            | 0.9981              |
+Baseline 1-thread `HnswIndex` build: **718.78 s**.
 
-Recall is stable within noise across all thread counts.
+| Index / Threads | Build Time | Speedup vs 1T `HnswIndex` | p50 (ef=40) | p99 (ef=40) | Tie-Recall@10 (ef=40) | p50 (ef=160) | p99 (ef=160) | Tie-Recall@10 (ef=160) | `index_memory_bytes` |
+|---|---|---|---|---|---|---|---|---|---|
+| `HnswIndex` (1T) | 718.78 s | 1.00× | 147.1 us | 457.0 us | 0.9504 | — | — | — | — |
+| `ConcurrentHnswIndex` (8T) | 362.33 s | **1.98×** | 155.3 us | 260.2 us | 0.9499 | 510.2 us | 1108.0 us | 0.9963 | 757,418,592 |
+| `ConcurrentHnswIndex` (32T) | 296.16 s | **2.43×** | 176.8 us | 310.8 us | 0.9503 | 500.2 us | 837.6 us | 0.9962 | 757,418,592 |
+
+Recall is unchanged within noise across all thread counts.

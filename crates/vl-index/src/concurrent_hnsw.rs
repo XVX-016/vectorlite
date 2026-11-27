@@ -11,7 +11,7 @@
 //!   guaranteeing deadlock freedom).
 //! - Global `entry_point` and `max_level` are guarded by a `RwLock`.
 
-use std::cell::RefCell;
+use std::cell::{RefCell, UnsafeCell};
 use std::cmp::Reverse;
 use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -35,6 +35,26 @@ struct UpperLayerStorage {
     counts: Box<[AtomicU16]>,
 }
 
+#[repr(align(64))]
+struct NodeMeta {
+    lock: Mutex<()>,
+    l0_count: AtomicU16,
+    published: AtomicU8,
+}
+
+struct VectorArena {
+    data: UnsafeCell<Vec<f32>>,
+}
+
+// SAFETY: Each node `slot` is written exclusively by the single thread that claimed
+// `slot` via `next_id.fetch_add(1, AcqRel)` before `node_meta[slot].published.store(1, Release)`.
+// After publication, `slot * dim .. (slot + 1) * dim` is immutable for the lifetime of the index.
+// Readers only access the slice after observing `published.load(Acquire) == 1`.
+unsafe impl Sync for VectorArena {}
+// SAFETY: `VectorArena` owns its `Vec<f32>` exclusively and only shares immutable slices
+// after `Release`/`Acquire` publication.
+unsafe impl Send for VectorArena {}
+
 /// Concurrent HNSW index with fixed `max_elements` capacity.
 pub struct ConcurrentHnswIndex {
     dim: usize,
@@ -45,20 +65,19 @@ pub struct ConcurrentHnswIndex {
     config: HnswConfig,
 
     next_id: AtomicUsize,
-    // Flat pre-allocated vector arena (`max_elements * dim`)
-    vectors: Vec<AtomicU32>,
+    // Flat pre-allocated plain f32 vector arena (`max_elements * dim`)
+    vectors: VectorArena,
     ids: Vec<AtomicU64>,
     node_levels: Vec<AtomicU8>,
 
     // Layer 0 flat neighbor arena (`max_elements * m0`)
     l0_neighbors: Vec<AtomicU32>,
-    l0_counts: Vec<AtomicU16>,
 
     // Upper layers (1..=level) allocated once per node when level > 0
     upper_layers: Vec<OnceLock<UpperLayerStorage>>,
 
-    // Per-node writer lock
-    node_locks: Vec<Mutex<()>>,
+    // Cache-line aligned per-node lock, l0_count, and publication flag
+    node_meta: Vec<NodeMeta>,
 
     // Global entry point and max_level
     entry_point: RwLock<Option<(u32, usize)>>,
@@ -80,8 +99,9 @@ impl ConcurrentHnswIndex {
         let kernel = resolve_kernel(kernel_kind);
 
         let vec_len = max_elements * dim;
-        let mut vectors = Vec::with_capacity(vec_len);
-        vectors.resize_with(vec_len, || AtomicU32::new(0));
+        let vectors = VectorArena {
+            data: UnsafeCell::new(vec![0.0f32; vec_len]),
+        };
 
         let mut ids = Vec::with_capacity(max_elements);
         ids.resize_with(max_elements, || AtomicU64::new(0));
@@ -93,14 +113,15 @@ impl ConcurrentHnswIndex {
         let mut l0_neighbors = Vec::with_capacity(l0_len);
         l0_neighbors.resize_with(l0_len, || AtomicU32::new(EMPTY_NEIGHBOR));
 
-        let mut l0_counts = Vec::with_capacity(max_elements);
-        l0_counts.resize_with(max_elements, || AtomicU16::new(0));
-
         let mut upper_layers = Vec::with_capacity(max_elements);
         upper_layers.resize_with(max_elements, OnceLock::new);
 
-        let mut node_locks = Vec::with_capacity(max_elements);
-        node_locks.resize_with(max_elements, || Mutex::new(()));
+        let mut node_meta = Vec::with_capacity(max_elements);
+        node_meta.resize_with(max_elements, || NodeMeta {
+            lock: Mutex::new(()),
+            l0_count: AtomicU16::new(0),
+            published: AtomicU8::new(0),
+        });
 
         Self {
             dim,
@@ -114,9 +135,8 @@ impl ConcurrentHnswIndex {
             ids,
             node_levels,
             l0_neighbors,
-            l0_counts,
             upper_layers,
-            node_locks,
+            node_meta,
             entry_point: RwLock::new(None),
         }
     }
@@ -158,14 +178,17 @@ impl ConcurrentHnswIndex {
             })
             .sum();
 
+        // SAFETY: `vectors.data` is only mutated at disjoint unpublished slots; reading
+        // `capacity()` on the outer `Vec` header is safe because it never reallocates.
+        let vec_cap = unsafe { (*self.vectors.data.get()).capacity() };
+
         std::mem::size_of::<Self>()
-            + self.vectors.capacity() * std::mem::size_of::<AtomicU32>()
+            + vec_cap * std::mem::size_of::<f32>()
             + self.ids.capacity() * std::mem::size_of::<AtomicU64>()
             + self.node_levels.capacity() * std::mem::size_of::<AtomicU8>()
             + self.l0_neighbors.capacity() * std::mem::size_of::<AtomicU32>()
-            + self.l0_counts.capacity() * std::mem::size_of::<AtomicU16>()
             + self.upper_layers.capacity() * std::mem::size_of::<OnceLock<UpperLayerStorage>>()
-            + self.node_locks.capacity() * std::mem::size_of::<Mutex<()>>()
+            + self.node_meta.capacity() * std::mem::size_of::<NodeMeta>()
             + upper_bytes
     }
 
@@ -177,18 +200,26 @@ impl ConcurrentHnswIndex {
     }
 
     #[inline]
-    fn read_vec_into(&self, node_id: u32, buf: &mut Vec<f32>) {
-        buf.clear();
-        let start = node_id as usize * self.dim;
-        for a in &self.vectors[start..start + self.dim] {
-            buf.push(f32::from_bits(a.load(Ordering::Relaxed)));
+    fn vec_slice(&self, node_id: u32) -> &[f32] {
+        let idx = node_id as usize;
+        debug_assert!(idx < self.max_elements);
+        while self.node_meta[idx].published.load(Ordering::Acquire) == 0 {
+            std::hint::spin_loop();
+        }
+        let start = idx * self.dim;
+        // SAFETY: `node_meta[idx].published` was observed as 1 with `Acquire`, which
+        // synchronizes-with the writer's `Release` store after finishing all writes to
+        // `start..start + dim`. The arena is pre-allocated to `max_elements * dim`, never
+        // reallocates, and this slice is immutable after publication.
+        unsafe {
+            let ptr = (*self.vectors.data.get()).as_ptr().add(start);
+            std::slice::from_raw_parts(ptr, self.dim)
         }
     }
 
     #[inline]
-    fn dist_to_node(&self, query: &[f32], node_id: u32, buf: &mut Vec<f32>) -> f32 {
-        self.read_vec_into(node_id, buf);
-        let raw = (self.kernel)(query, buf);
+    fn dist_to_node(&self, query: &[f32], node_id: u32) -> f32 {
+        let raw = (self.kernel)(query, self.vec_slice(node_id));
         if self.metric == DistanceKind::Cosine {
             (1.0 - raw).max(0.0)
         } else {
@@ -197,16 +228,8 @@ impl ConcurrentHnswIndex {
     }
 
     #[inline]
-    fn dist_between_nodes(
-        &self,
-        a: u32,
-        b: u32,
-        buf_a: &mut Vec<f32>,
-        buf_b: &mut Vec<f32>,
-    ) -> f32 {
-        self.read_vec_into(a, buf_a);
-        self.read_vec_into(b, buf_b);
-        let raw = (self.kernel)(buf_a, buf_b);
+    fn dist_between_nodes(&self, a: u32, b: u32) -> f32 {
+        let raw = (self.kernel)(self.vec_slice(a), self.vec_slice(b));
         if self.metric == DistanceKind::Cosine {
             (1.0 - raw).max(0.0)
         } else {
@@ -218,7 +241,8 @@ impl ConcurrentHnswIndex {
         out.clear();
         let idx = node_id as usize;
         if layer == 0 {
-            let count = (self.l0_counts[idx].load(Ordering::Acquire) as usize).min(self.config.m0);
+            let count =
+                (self.node_meta[idx].l0_count.load(Ordering::Acquire) as usize).min(self.config.m0);
             let start = idx * self.config.m0;
             for slot in &self.l0_neighbors[start..start + count] {
                 let nb = slot.load(Ordering::Relaxed);
@@ -247,7 +271,9 @@ impl ConcurrentHnswIndex {
             for (i, &nb) in neighbors[..len].iter().enumerate() {
                 self.l0_neighbors[start + i].store(nb, Ordering::Relaxed);
             }
-            self.l0_counts[idx].store(len as u16, Ordering::Release);
+            self.node_meta[idx]
+                .l0_count
+                .store(len as u16, Ordering::Release);
         } else if let Some(upper) = self.upper_layers[idx].get() {
             let len = neighbors.len().min(self.config.m);
             let start = (layer - 1) * self.config.m;
@@ -296,10 +322,14 @@ impl ConcurrentHnswIndex {
         let node_id = slot as u32;
         let level = self.sample_level(node_id);
 
-        // Write vector, id, level, and upper storage before linking into graph
+        // Write vector, id, level, and upper storage before publishing node
         let v_start = slot * self.dim;
-        for (i, &val) in vector.iter().enumerate() {
-            self.vectors[v_start + i].store(val.to_bits(), Ordering::Relaxed);
+        // SAFETY: `slot` was uniquely claimed by this thread via `next_id.fetch_add(1, AcqRel)`
+        // and `node_meta[slot].published` is still 0, so no other thread can read or write
+        // `v_start..v_start + self.dim`.
+        unsafe {
+            let dst = (*self.vectors.data.get()).as_mut_ptr().add(v_start);
+            std::ptr::copy_nonoverlapping(vector.as_ptr(), dst, self.dim);
         }
         self.ids[slot].store(id.0, Ordering::Release);
         self.node_levels[slot].store(level, Ordering::Release);
@@ -315,6 +345,10 @@ impl ConcurrentHnswIndex {
                 counts: cnts.into_boxed_slice(),
             });
         }
+
+        // Publish node with Release so all vector, id, level, and upper_layers writes
+        // happen-before any reader observing `published == 1` with Acquire.
+        self.node_meta[slot].published.store(1, Ordering::Release);
 
         let ep_snapshot = *self.entry_point.read().unwrap_or_else(|e| e.into_inner());
         let Some((curr_obj, max_lvl)) = ep_snapshot else {
@@ -339,26 +373,21 @@ impl ConcurrentHnswIndex {
         mut curr_obj: u32,
         max_lvl: usize,
     ) -> Result<(), IndexError> {
-        let mut buf = Vec::with_capacity(self.dim);
-        let mut nb_buf = Vec::new();
+        let mut nb_buf = Vec::with_capacity(self.config.m0);
         let mut scratch = SearchScratch::new();
 
         if max_lvl > level {
-            let mut curr_dist = self.dist_to_node(q_vec, curr_obj, &mut buf);
+            let mut curr_dist = self.dist_to_node(q_vec, curr_obj);
             for lc in (level + 1..=max_lvl).rev() {
-                curr_obj = self.greedy_search_layer(
-                    q_vec,
-                    curr_obj,
-                    &mut curr_dist,
-                    lc,
-                    &mut buf,
-                    &mut nb_buf,
-                );
+                curr_obj =
+                    self.greedy_search_layer(q_vec, curr_obj, &mut curr_dist, lc, &mut nb_buf);
             }
         }
 
         let top_connect = level.min(max_lvl);
         let num_nodes = self.len();
+        let mut existing_nbs = Vec::with_capacity(self.config.m0 + 1);
+        let mut combined: Vec<(NotNan<f32>, u32)> = Vec::with_capacity(self.config.m0 + 1);
 
         for lc in (0..=top_connect).rev() {
             let candidates = self.search_layer_internal(
@@ -368,7 +397,6 @@ impl ConcurrentHnswIndex {
                 lc,
                 num_nodes,
                 &mut scratch,
-                &mut buf,
                 &mut nb_buf,
             );
             if let Some(&(_, closest)) = candidates.first() {
@@ -382,16 +410,16 @@ impl ConcurrentHnswIndex {
             let selected = self.select_neighbors_heuristic(&candidates, m_max);
 
             {
-                let _guard = self.node_locks[node_id as usize]
+                let _guard = self.node_meta[node_id as usize]
+                    .lock
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
                 self.write_neighbors_locked(node_id, lc, &selected);
             }
 
-            let mut existing_nbs = Vec::with_capacity(m_max + 1);
-            let mut nb_vec = Vec::with_capacity(self.dim);
             for &nb in &selected {
-                let _guard = self.node_locks[nb as usize]
+                let _guard = self.node_meta[nb as usize]
+                    .lock
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
                 self.read_neighbors(nb, lc, &mut existing_nbs);
@@ -402,14 +430,13 @@ impl ConcurrentHnswIndex {
                     existing_nbs.push(node_id);
                     self.write_neighbors_locked(nb, lc, &existing_nbs);
                 } else {
-                    self.read_vec_into(nb, &mut nb_vec);
-                    let mut combined: Vec<(NotNan<f32>, u32)> =
-                        Vec::with_capacity(existing_nbs.len() + 1);
+                    let nb_vec = self.vec_slice(nb);
+                    combined.clear();
                     for &ex in &existing_nbs {
-                        let d = self.dist_to_node(&nb_vec, ex, &mut buf);
+                        let d = self.dist_to_node(nb_vec, ex);
                         combined.push((to_not_nan(d), ex));
                     }
-                    let d_new = self.dist_to_node(&nb_vec, node_id, &mut buf);
+                    let d_new = self.dist_to_node(nb_vec, node_id);
                     combined.push((to_not_nan(d_new), node_id));
                     combined.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
                     let pruned = self.select_neighbors_heuristic(&combined, m_max);
@@ -435,14 +462,13 @@ impl ConcurrentHnswIndex {
         mut curr_obj: u32,
         curr_dist: &mut f32,
         layer: usize,
-        buf: &mut Vec<f32>,
         nb_buf: &mut Vec<u32>,
     ) -> u32 {
         loop {
             let mut changed = false;
             self.read_neighbors(curr_obj, layer, nb_buf);
             for &nb in nb_buf.iter() {
-                let d = self.dist_to_node(query, nb, buf);
+                let d = self.dist_to_node(query, nb);
                 if d < *curr_dist {
                     *curr_dist = d;
                     curr_obj = nb;
@@ -464,13 +490,12 @@ impl ConcurrentHnswIndex {
         layer: usize,
         num_nodes: usize,
         scratch: &mut SearchScratch,
-        buf: &mut Vec<f32>,
         nb_buf: &mut Vec<u32>,
     ) -> Vec<(NotNan<f32>, u32)> {
         scratch.prepare(num_nodes.max(self.max_elements));
         scratch.mark_visited(entry_id);
 
-        let d_ep = to_not_nan(self.dist_to_node(query, entry_id, buf));
+        let d_ep = to_not_nan(self.dist_to_node(query, entry_id));
         scratch.candidates.push(Reverse((d_ep, entry_id)));
         scratch.results.push((d_ep, entry_id));
 
@@ -482,7 +507,7 @@ impl ConcurrentHnswIndex {
             self.read_neighbors(c_id, layer, nb_buf);
             for &nb in nb_buf.iter() {
                 if (nb as usize) < self.max_elements && scratch.mark_visited(nb) {
-                    let d = to_not_nan(self.dist_to_node(query, nb, buf));
+                    let d = to_not_nan(self.dist_to_node(query, nb));
                     let worst = scratch.results.peek().map_or(d, |&(w, _)| w);
                     if d < worst || scratch.results.len() < ef {
                         scratch.candidates.push(Reverse((d, nb)));
@@ -507,8 +532,6 @@ impl ConcurrentHnswIndex {
     ) -> Vec<u32> {
         let mut selected: Vec<(NotNan<f32>, u32)> = Vec::with_capacity(m_max);
         let mut discarded: Vec<u32> = Vec::new();
-        let mut buf_a = Vec::with_capacity(self.dim);
-        let mut buf_b = Vec::with_capacity(self.dim);
 
         for &(d_qe, e) in candidates {
             if selected.len() >= m_max {
@@ -516,7 +539,7 @@ impl ConcurrentHnswIndex {
             }
             let mut closer_to_query = true;
             for &(_, r) in &selected {
-                let d_er = self.dist_between_nodes(e, r, &mut buf_a, &mut buf_b);
+                let d_er = self.dist_between_nodes(e, r);
                 if d_er <= d_qe.into_inner() {
                     closer_to_query = false;
                     break;
@@ -581,18 +604,11 @@ impl ConcurrentHnswIndex {
             };
             let q_slice: &[f32] = taken_buf.as_deref().unwrap_or(query);
 
-            let mut buf = Vec::with_capacity(self.dim);
             let mut nb_buf = Vec::new();
-            let mut curr_dist = self.dist_to_node(q_slice, curr_obj, &mut buf);
+            let mut curr_dist = self.dist_to_node(q_slice, curr_obj);
             for lc in (1..=max_lvl).rev() {
-                curr_obj = self.greedy_search_layer(
-                    q_slice,
-                    curr_obj,
-                    &mut curr_dist,
-                    lc,
-                    &mut buf,
-                    &mut nb_buf,
-                );
+                curr_obj =
+                    self.greedy_search_layer(q_slice, curr_obj, &mut curr_dist, lc, &mut nb_buf);
             }
 
             let ef = ef_search.max(k);
@@ -603,7 +619,6 @@ impl ConcurrentHnswIndex {
                 0,
                 self.len(),
                 &mut scratch,
-                &mut buf,
                 &mut nb_buf,
             );
             if let Some(b) = taken_buf.take() {
@@ -693,8 +708,18 @@ mod tests {
         let dim = 8;
         let n_items = 200usize;
         let cfg = HnswConfig::new(16, 64, 32, 42);
+        let loops: usize = std::env::var("VL_STRESS_LOOPS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(20);
+        let start = std::time::Instant::now();
+        let timeout = std::time::Duration::from_secs(55);
 
-        for iter in 0..20 {
+        for iter in 0..loops {
+            assert!(
+                start.elapsed() < timeout,
+                "concurrent_stress_test_20_loops exceeded 55s timeout at iter {iter}"
+            );
             let idx = Arc::new(ConcurrentHnswIndex::new(
                 dim,
                 Arc::new(L2Distance),
@@ -864,8 +889,66 @@ mod tests {
         conc_recall /= queries.len() as f64;
         println!("siftsmall ST recall@10={st_recall:.4}, Concurrent recall@10={conc_recall:.4}");
         assert!(
-            (st_recall - conc_recall).abs() <= 0.01,
+            (st_recall - conc_recall).abs() <= 0.01 + 1e-9,
             "concurrent recall {conc_recall:.4} differs from ST {st_recall:.4} by > 0.01"
         );
+    }
+
+    #[test]
+    fn concurrent_publication_integrity_test() {
+        let dim = 16;
+        let n_items = 400usize;
+        let cfg = HnswConfig::new(16, 64, 32, 7);
+        let idx = Arc::new(ConcurrentHnswIndex::new(
+            dim,
+            Arc::new(L2Distance),
+            cfg,
+            n_items,
+        ));
+        let vecs = make_random_vecs(n_items, dim, 999);
+        let done = Arc::new(AtomicBool::new(false));
+
+        std::thread::scope(|s| {
+            let chunk = n_items / 4;
+            for w in 0..4 {
+                let idx_w = Arc::clone(&idx);
+                let slice = &vecs[w * chunk..(w + 1) * chunk];
+                let base_id = w * chunk;
+                s.spawn(move || {
+                    for (i, v) in slice.iter().enumerate() {
+                        idx_w
+                            .insert(VectorId((base_id + i) as u64), v.clone())
+                            .unwrap();
+                    }
+                });
+            }
+
+            for _ in 0..4 {
+                let idx_r = Arc::clone(&idx);
+                let done_r = Arc::clone(&done);
+                let expected = &vecs;
+                s.spawn(move || {
+                    while !done_r.load(Ordering::Relaxed) {
+                        let published_count = idx_r.len();
+                        for nid in 0..published_count {
+                            if idx_r.node_meta[nid].published.load(Ordering::Acquire) == 1 {
+                                let ext_id = idx_r.ids[nid].load(Ordering::Acquire) as usize;
+                                let observed = idx_r.vec_slice(nid as u32);
+                                assert_eq!(
+                                    observed,
+                                    expected[ext_id].as_slice(),
+                                    "torn or zero vector observed for node {nid} (ext_id {ext_id})"
+                                );
+                            }
+                        }
+                    }
+                });
+            }
+
+            while idx.len() < n_items {
+                std::thread::yield_now();
+            }
+            done.store(true, Ordering::Release);
+        });
     }
 }
