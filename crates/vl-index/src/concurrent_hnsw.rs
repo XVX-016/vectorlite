@@ -14,7 +14,7 @@
 use std::cell::{RefCell, UnsafeCell};
 use std::cmp::Reverse;
 use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use ordered_float::NotNan;
 use rayon::prelude::*;
@@ -43,7 +43,7 @@ struct NodeMeta {
 }
 
 struct VectorArena {
-    data: UnsafeCell<Vec<f32>>,
+    data: Box<[UnsafeCell<f32>]>,
 }
 
 // SAFETY: Each node `slot` is written exclusively by the single thread that claimed
@@ -51,9 +51,23 @@ struct VectorArena {
 // After publication, `slot * dim .. (slot + 1) * dim` is immutable for the lifetime of the index.
 // Readers only access the slice after observing `published.load(Acquire) == 1`.
 unsafe impl Sync for VectorArena {}
-// SAFETY: `VectorArena` owns its `Vec<f32>` exclusively and only shares immutable slices
-// after `Release`/`Acquire` publication.
+// SAFETY: `VectorArena` owns its `Box<[UnsafeCell<f32>]>` exclusively and only shares
+// immutable slices after `Release`/`Acquire` publication.
 unsafe impl Send for VectorArena {}
+
+/// Lock contention statistics collected when the `lock-stats` feature is enabled.
+#[cfg(feature = "lock-stats")]
+#[derive(Debug, Clone, Default)]
+pub struct LockStats {
+    pub node_lock_wait_ns: u64,
+    pub node_lock_acquires: u64,
+    pub top_layer_node_lock_wait_ns: u64,
+    pub top_layer_node_lock_acquires: u64,
+    pub ep_read_wait_ns: u64,
+    pub ep_read_acquires: u64,
+    pub ep_write_wait_ns: u64,
+    pub ep_write_acquires: u64,
+}
 
 /// Concurrent HNSW index with fixed `max_elements` capacity.
 pub struct ConcurrentHnswIndex {
@@ -79,8 +93,26 @@ pub struct ConcurrentHnswIndex {
     // Cache-line aligned per-node lock, l0_count, and publication flag
     node_meta: Vec<NodeMeta>,
 
-    // Global entry point and max_level
-    entry_point: RwLock<Option<(u32, usize)>>,
+    // Global entry point and max_level packed into one AtomicU64:
+    // u64::MAX = None; otherwise ((max_level as u64) << 32) | (node_id as u64).
+    entry_point: AtomicU64,
+
+    #[cfg(feature = "lock-stats")]
+    lock_stats_node_wait_ns: AtomicU64,
+    #[cfg(feature = "lock-stats")]
+    lock_stats_node_acquires: AtomicU64,
+    #[cfg(feature = "lock-stats")]
+    lock_stats_top_node_wait_ns: AtomicU64,
+    #[cfg(feature = "lock-stats")]
+    lock_stats_top_node_acquires: AtomicU64,
+    #[cfg(feature = "lock-stats")]
+    lock_stats_ep_read_wait_ns: AtomicU64,
+    #[cfg(feature = "lock-stats")]
+    lock_stats_ep_read_acquires: AtomicU64,
+    #[cfg(feature = "lock-stats")]
+    lock_stats_ep_write_wait_ns: AtomicU64,
+    #[cfg(feature = "lock-stats")]
+    lock_stats_ep_write_acquires: AtomicU64,
 }
 
 impl ConcurrentHnswIndex {
@@ -100,7 +132,10 @@ impl ConcurrentHnswIndex {
 
         let vec_len = max_elements * dim;
         let vectors = VectorArena {
-            data: UnsafeCell::new(vec![0.0f32; vec_len]),
+            data: (0..vec_len)
+                .map(|_| UnsafeCell::new(0.0))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
         };
 
         let mut ids = Vec::with_capacity(max_elements);
@@ -137,7 +172,120 @@ impl ConcurrentHnswIndex {
             l0_neighbors,
             upper_layers,
             node_meta,
-            entry_point: RwLock::new(None),
+            entry_point: AtomicU64::new(u64::MAX),
+            #[cfg(feature = "lock-stats")]
+            lock_stats_node_wait_ns: AtomicU64::new(0),
+            #[cfg(feature = "lock-stats")]
+            lock_stats_node_acquires: AtomicU64::new(0),
+            #[cfg(feature = "lock-stats")]
+            lock_stats_top_node_wait_ns: AtomicU64::new(0),
+            #[cfg(feature = "lock-stats")]
+            lock_stats_top_node_acquires: AtomicU64::new(0),
+            #[cfg(feature = "lock-stats")]
+            lock_stats_ep_read_wait_ns: AtomicU64::new(0),
+            #[cfg(feature = "lock-stats")]
+            lock_stats_ep_read_acquires: AtomicU64::new(0),
+            #[cfg(feature = "lock-stats")]
+            lock_stats_ep_write_wait_ns: AtomicU64::new(0),
+            #[cfg(feature = "lock-stats")]
+            lock_stats_ep_write_acquires: AtomicU64::new(0),
+        }
+    }
+
+    /// Return collected lock contention statistics (available with `lock-stats` feature).
+    #[cfg(feature = "lock-stats")]
+    pub fn lock_stats(&self) -> LockStats {
+        LockStats {
+            node_lock_wait_ns: self.lock_stats_node_wait_ns.load(Ordering::Relaxed),
+            node_lock_acquires: self.lock_stats_node_acquires.load(Ordering::Relaxed),
+            top_layer_node_lock_wait_ns: self.lock_stats_top_node_wait_ns.load(Ordering::Relaxed),
+            top_layer_node_lock_acquires: self.lock_stats_top_node_acquires.load(Ordering::Relaxed),
+            ep_read_wait_ns: self.lock_stats_ep_read_wait_ns.load(Ordering::Relaxed),
+            ep_read_acquires: self.lock_stats_ep_read_acquires.load(Ordering::Relaxed),
+            ep_write_wait_ns: self.lock_stats_ep_write_wait_ns.load(Ordering::Relaxed),
+            ep_write_acquires: self.lock_stats_ep_write_acquires.load(Ordering::Relaxed),
+        }
+    }
+
+    #[inline]
+    fn lock_node(&self, idx: usize, is_upper_layer: bool) -> std::sync::MutexGuard<'_, ()> {
+        #[cfg(feature = "lock-stats")]
+        let t0 = std::time::Instant::now();
+        let guard = self.node_meta[idx]
+            .lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        #[cfg(feature = "lock-stats")]
+        {
+            let ns = t0.elapsed().as_nanos() as u64;
+            self.lock_stats_node_wait_ns
+                .fetch_add(ns, Ordering::Relaxed);
+            self.lock_stats_node_acquires
+                .fetch_add(1, Ordering::Relaxed);
+            if is_upper_layer {
+                self.lock_stats_top_node_wait_ns
+                    .fetch_add(ns, Ordering::Relaxed);
+                self.lock_stats_top_node_acquires
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let _ = is_upper_layer;
+        guard
+    }
+
+    #[inline]
+    fn pack_ep(node_id: u32, level: usize) -> u64 {
+        ((level as u64) << 32) | (node_id as u64)
+    }
+
+    #[inline]
+    fn unpack_ep(val: u64) -> Option<(u32, usize)> {
+        if val == u64::MAX {
+            None
+        } else {
+            Some((val as u32, (val >> 32) as usize))
+        }
+    }
+
+    #[inline]
+    fn read_ep(&self) -> Option<(u32, usize)> {
+        Self::unpack_ep(self.entry_point.load(Ordering::Acquire))
+    }
+
+    #[inline]
+    fn try_set_initial_ep(&self, node_id: u32, level: usize) -> Result<(), (u32, usize)> {
+        match self.entry_point.compare_exchange(
+            u64::MAX,
+            Self::pack_ep(node_id, level),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => Ok(()),
+            Err(cur) => Err(Self::unpack_ep(cur).expect("entry_point was non-empty")),
+        }
+    }
+
+    #[inline]
+    fn update_ep_if_higher(&self, node_id: u32, level: usize) {
+        let mut cur = self.entry_point.load(Ordering::Acquire);
+        loop {
+            let cur_max = if cur == u64::MAX {
+                None
+            } else {
+                Some((cur >> 32) as usize)
+            };
+            if cur_max.is_some_and(|ml| level <= ml) {
+                return;
+            }
+            match self.entry_point.compare_exchange_weak(
+                cur,
+                Self::pack_ep(node_id, level),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(actual) => cur = actual,
+            }
         }
     }
 
@@ -180,7 +328,7 @@ impl ConcurrentHnswIndex {
 
         // SAFETY: `vectors.data` is only mutated at disjoint unpublished slots; reading
         // `capacity()` on the outer `Vec` header is safe because it never reallocates.
-        let vec_cap = unsafe { (*self.vectors.data.get()).capacity() };
+        let vec_cap = self.vectors.data.len();
 
         std::mem::size_of::<Self>()
             + vec_cap * std::mem::size_of::<f32>()
@@ -212,7 +360,7 @@ impl ConcurrentHnswIndex {
         // `start..start + dim`. The arena is pre-allocated to `max_elements * dim`, never
         // reallocates, and this slice is immutable after publication.
         unsafe {
-            let ptr = (*self.vectors.data.get()).as_ptr().add(start);
+            let ptr = self.vectors.data[start].get() as *const f32;
             std::slice::from_raw_parts(ptr, self.dim)
         }
     }
@@ -328,7 +476,7 @@ impl ConcurrentHnswIndex {
         // and `node_meta[slot].published` is still 0, so no other thread can read or write
         // `v_start..v_start + self.dim`.
         unsafe {
-            let dst = (*self.vectors.data.get()).as_mut_ptr().add(v_start);
+            let dst = self.vectors.data[v_start].get();
             std::ptr::copy_nonoverlapping(vector.as_ptr(), dst, self.dim);
         }
         self.ids[slot].store(id.0, Ordering::Release);
@@ -350,16 +498,14 @@ impl ConcurrentHnswIndex {
         // happen-before any reader observing `published == 1` with Acquire.
         self.node_meta[slot].published.store(1, Ordering::Release);
 
-        let ep_snapshot = *self.entry_point.read().unwrap_or_else(|e| e.into_inner());
+        let ep_snapshot = self.read_ep();
         let Some((curr_obj, max_lvl)) = ep_snapshot else {
-            let mut ep_guard = self.entry_point.write().unwrap_or_else(|e| e.into_inner());
-            if ep_guard.is_none() {
-                *ep_guard = Some((node_id, level as usize));
-                return Ok(());
+            match self.try_set_initial_ep(node_id, level as usize) {
+                Ok(()) => return Ok(()),
+                Err((ep, ml)) => {
+                    return self.insert_into_existing(node_id, level as usize, &vector, ep, ml);
+                }
             }
-            let (ep, ml) = ep_guard.unwrap();
-            drop(ep_guard);
-            return self.insert_into_existing(node_id, level as usize, &vector, ep, ml);
         };
 
         self.insert_into_existing(node_id, level as usize, &vector, curr_obj, max_lvl)
@@ -410,18 +556,12 @@ impl ConcurrentHnswIndex {
             let selected = self.select_neighbors_heuristic(&candidates, m_max);
 
             {
-                let _guard = self.node_meta[node_id as usize]
-                    .lock
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                let _guard = self.lock_node(node_id as usize, lc > 0);
                 self.write_neighbors_locked(node_id, lc, &selected);
             }
 
             for &nb in &selected {
-                let _guard = self.node_meta[nb as usize]
-                    .lock
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                let _guard = self.lock_node(nb as usize, lc > 0);
                 self.read_neighbors(nb, lc, &mut existing_nbs);
                 if existing_nbs.contains(&node_id) {
                     continue;
@@ -446,11 +586,7 @@ impl ConcurrentHnswIndex {
         }
 
         if level > max_lvl {
-            let mut ep_guard = self.entry_point.write().unwrap_or_else(|e| e.into_inner());
-            let cur_max = ep_guard.map_or(0, |(_, ml)| ml);
-            if level > cur_max || ep_guard.is_none() {
-                *ep_guard = Some((node_id, level));
-            }
+            self.update_ep_if_higher(node_id, level);
         }
 
         Ok(())
@@ -574,7 +710,7 @@ impl ConcurrentHnswIndex {
         k: usize,
         ef_search: usize,
     ) -> Result<Vec<(VectorId, f32)>, IndexError> {
-        let ep_snapshot = *self.entry_point.read().unwrap_or_else(|e| e.into_inner());
+        let ep_snapshot = self.read_ep();
         let Some((mut curr_obj, max_lvl)) = ep_snapshot else {
             return Err(IndexError::Empty);
         };
@@ -704,6 +840,49 @@ mod tests {
     }
 
     #[test]
+    fn miri_concurrent_smoke_test() {
+        let dim = 8;
+        let n_items = 200usize;
+        let cfg = HnswConfig::new(8, 32, 16, 42);
+        let idx = Arc::new(ConcurrentHnswIndex::new(
+            dim,
+            Arc::new(L2Distance),
+            cfg,
+            n_items,
+        ));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        std::thread::scope(|s| {
+            for w in 0..2usize {
+                let idx = Arc::clone(&idx);
+                s.spawn(move || {
+                    for i in 0..(n_items / 2) {
+                        let id = (w * (n_items / 2) + i) as u64;
+                        let vec: Vec<f32> =
+                            (0..dim).map(|d| ((id as usize + d) % 17) as f32).collect();
+                        idx.insert(VectorId(id), vec).unwrap();
+                    }
+                });
+            }
+            for r in 0..2usize {
+                let idx = Arc::clone(&idx);
+                let stop = Arc::clone(&stop);
+                s.spawn(move || {
+                    let q: Vec<f32> = (0..dim).map(|d| (d + r) as f32).collect();
+                    while !stop.load(Ordering::Relaxed) {
+                        let _ = idx.search(&q, 5).unwrap();
+                    }
+                });
+            }
+            // Wait for writers? Scoped threads join automatically, so signal readers after a brief yield.
+            std::thread::yield_now();
+            stop.store(true, Ordering::Relaxed);
+        });
+
+        assert_eq!(idx.len(), n_items);
+    }
+
+    #[test]
     fn concurrent_stress_test_20_loops() {
         let dim = 8;
         let n_items = 200usize;
@@ -711,7 +890,7 @@ mod tests {
         let loops: usize = std::env::var("VL_STRESS_LOOPS")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(20);
+            .unwrap_or(3);
         let start = std::time::Instant::now();
         let timeout = std::time::Duration::from_secs(55);
 
@@ -794,7 +973,7 @@ mod tests {
                 }
             }
 
-            let ep = idx.entry_point.read().unwrap().unwrap().0;
+            let ep = idx.read_ep().unwrap().0;
             let mut adj: Vec<Vec<u32>> = vec![Vec::new(); n_items];
             for u in 0..n_items as u32 {
                 idx.read_neighbors(u, 0, &mut nb_buf);

@@ -94,3 +94,12 @@ Baseline 1-thread `HnswIndex` build: **718.78 s**.
 | `ConcurrentHnswIndex` (32T) | 296.16 s | **2.43×** | 176.8 us | 310.8 us | 0.9503 | 500.2 us | 837.6 us | 0.9962 | 757,418,592 |
 
 Recall is unchanged within noise across all thread counts.
+
+
+## Non-Atomic Shared Fields & Synchronization Rules (`ConcurrentHnswIndex`)
+
+| Field | Underlying Type | Who Writes & When | Visibility (`Release` / `Acquire` Pair) |
+| :--- | :--- | :--- | :--- |
+| `vectors` (`VectorArena`) | `Box<[UnsafeCell<f32>]>` | Only the single writer thread that uniquely claimed `slot` via `next_id.fetch_add(1, AcqRel)` writes `slot * dim .. (slot + 1) * dim` once before publication. Immutable thereafter. | Writer: `node_meta[slot].published.store(1, Ordering::Release)`. Reader: `node_meta[slot].published.load(Ordering::Acquire) == 1` (or transitive `Acquire` on `entry_point` / neighbor lists, which are only linked after publication). |
+| `upper_layers[slot]` | `OnceLock<UpperLayerStorage>` | Only the single writer thread that claimed `slot` calls `set(...)` once when `level > 0`, before publication. | `OnceLock::set` / `OnceLock::get` internal `Release`/`Acquire` + `node_meta[slot].published.store(1, Ordering::Release)` / `load(Ordering::Acquire)`. |
+| `dim`, `max_elements`, `distance`, `metric`, `kernel`, `config` | Plain values / `Arc<dyn Distance>` / fn pointer | Initialized once in `ConcurrentHnswIndex::new()`; never mutated. | Immutable after construction; safely shared across threads. |

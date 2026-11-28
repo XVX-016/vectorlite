@@ -6,6 +6,9 @@ rust-version.workspace = true
 license.workspace = true
 description = "VectorLite index implementations: brute-force, HNSW, and quantizers."
 
+[features]
+lock-stats = []
+
 [dependencies]
 thiserror = { workspace = true }
 vl-core = { path = "../vl-core" }

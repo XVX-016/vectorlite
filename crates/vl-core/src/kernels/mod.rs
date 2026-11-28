@@ -23,7 +23,7 @@ pub type DistanceKernelFn = fn(&[f32], &[f32]) -> f32;
 /// Resolve the fastest available unchecked distance kernel for the current CPU
 /// once at index construction time.
 pub fn resolve_kernel(kind: DistanceKind) -> DistanceKernelFn {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
     {
         if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
             fn avx2_l2(a: &[f32], b: &[f32]) -> f32 {
