@@ -149,6 +149,7 @@ pub struct WalWriter<F: StorageFile = File> {
     dim: usize,
     policy: FsyncPolicy,
     stop_flag: Arc<AtomicBool>,
+    poisoned: AtomicBool,
     sync_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -219,6 +220,7 @@ impl<F: StorageFile + 'static> WalWriter<F> {
             dim: header.dim as usize,
             policy,
             stop_flag,
+            poisoned: AtomicBool::new(false),
             sync_thread: Mutex::new(None),
         })
     }
@@ -271,11 +273,23 @@ impl<F: StorageFile + 'static> WalWriter<F> {
     }
 
     fn write_raw(&self, buf: &[u8]) -> Result<u64, StorageError> {
+        if self.poisoned.load(Ordering::Acquire) {
+            return Err(StorageError::Poisoned);
+        }
         let mut guard = self.inner.lock().map_err(|_| StorageError::Poisoned)?;
-        guard.writer.write_all(buf)?;
-        guard.writer.flush()?;
+        if let Err(e) = guard.writer.write_all(buf) {
+            self.poisoned.store(true, Ordering::Release);
+            return Err(StorageError::Io(e));
+        }
+        if let Err(e) = guard.writer.flush() {
+            self.poisoned.store(true, Ordering::Release);
+            return Err(StorageError::Io(e));
+        }
         if matches!(self.policy, FsyncPolicy::Always) {
-            guard.writer.get_ref().sync_all()?;
+            if let Err(e) = guard.writer.get_ref().sync_all() {
+                self.poisoned.store(true, Ordering::Release);
+                return Err(StorageError::Io(e));
+            }
         }
         guard.bytes_written += buf.len() as u64;
         Ok(guard.bytes_written)
@@ -283,9 +297,18 @@ impl<F: StorageFile + 'static> WalWriter<F> {
 
     /// Flush and `sync_all` the underlying WAL file.
     pub fn sync(&self) -> Result<(), StorageError> {
+        if self.poisoned.load(Ordering::Acquire) {
+            return Err(StorageError::Poisoned);
+        }
         let mut guard = self.inner.lock().map_err(|_| StorageError::Poisoned)?;
-        guard.writer.flush()?;
-        guard.writer.get_ref().sync_all()?;
+        if let Err(e) = guard.writer.flush() {
+            self.poisoned.store(true, Ordering::Release);
+            return Err(StorageError::Io(e));
+        }
+        if let Err(e) = guard.writer.get_ref().sync_all() {
+            self.poisoned.store(true, Ordering::Release);
+            return Err(StorageError::Io(e));
+        }
         Ok(())
     }
 
@@ -385,12 +408,18 @@ impl WalReader {
             let payload_len = u32::from_le_bytes(len_buf) as u64;
 
             // Bounds check payload_len against remaining file bytes before allocating.
-            if payload_len < RECORD_META_SIZE as u64 || 4 + payload_len + 4 > remaining {
-                // If this is the last bytes in the file, treat as torn tail; otherwise corrupt.
-                if repair || 4 + payload_len + 4 > remaining {
+            let total_record_len = 4u64.saturating_add(payload_len).saturating_add(4);
+            if payload_len < RECORD_META_SIZE as u64 || total_record_len > remaining {
+                if repair {
                     truncate_to = Some(offset);
                     break;
                 }
+                return Err(StorageError::CorruptWal {
+                    offset,
+                    reason: format!(
+                        "invalid payload_len {payload_len} (remaining {remaining} bytes)"
+                    ),
+                });
             }
 
             let mut frame = vec![0u8; 4 + payload_len as usize];
@@ -492,73 +521,545 @@ impl WalReader {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
+    use proptest::prelude::*;
+    use std::io::{self, Cursor, Write};
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
-    #[test]
-    fn wal_roundtrip_and_torn_tail() {
-        let dir = std::env::temp_dir().join("vl_wal_test_torn");
+    fn temp_wal_path(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("vl_wal_test_{name}_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("wal-1.log");
+        (dir, path)
+    }
 
-        {
-            let w = WalWriter::create(&path, 3, DistanceKind::L2, 1, FsyncPolicy::Always).unwrap();
-            for i in 1..=10u64 {
-                w.append_upsert(i, VectorId(i), &[i as f32, 0.0, 1.0])
-                    .unwrap();
+    struct MockStorageFile {
+        inner: Cursor<Vec<u8>>,
+        sync_count: Arc<AtomicUsize>,
+        fail_write: Arc<AtomicBool>,
+        fail_sync: Arc<AtomicBool>,
+    }
+
+    impl MockStorageFile {
+        fn new(
+            sync_count: Arc<AtomicUsize>,
+            fail_write: Arc<AtomicBool>,
+            fail_sync: Arc<AtomicBool>,
+        ) -> Self {
+            Self {
+                inner: Cursor::new(Vec::new()),
+                sync_count,
+                fail_write,
+                fail_sync,
             }
-            w.append_delete(11, VectorId(5)).unwrap();
+        }
+    }
+
+    impl Read for MockStorageFile {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.inner.read(buf)
+        }
+    }
+
+    impl Write for MockStorageFile {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.fail_write.load(AtomicOrdering::Acquire) {
+                return Err(io::Error::other("injected write error"));
+            }
+            self.inner.write(buf)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            if self.fail_write.load(AtomicOrdering::Acquire) {
+                return Err(io::Error::other("injected flush error"));
+            }
+            self.inner.flush()
+        }
+    }
+
+    impl Seek for MockStorageFile {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+
+    impl StorageFile for MockStorageFile {
+        fn sync_all(&self) -> io::Result<()> {
+            if self.fail_sync.load(AtomicOrdering::Acquire) {
+                return Err(io::Error::other("injected sync error"));
+            }
+            self.sync_count.fetch_add(1, AtomicOrdering::AcqRel);
+            Ok(())
+        }
+
+        fn set_len(&self, _size: u64) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn wal_roundtrip_100_mixed_records() {
+        let (dir, path) = temp_wal_path("roundtrip_100");
+        let mut expected = Vec::new();
+        {
+            let w = WalWriter::create(&path, 4, DistanceKind::L2, 10, FsyncPolicy::Always).unwrap();
+            for i in 0..100u64 {
+                let seq = 10 + i;
+                if i % 3 == 0 {
+                    w.append_delete(seq, VectorId(i)).unwrap();
+                    expected.push(WalRecord::Delete {
+                        seq,
+                        id: VectorId(i),
+                    });
+                } else {
+                    let v = vec![i as f32, (i + 1) as f32, 0.5, -1.0];
+                    w.append_upsert(seq, VectorId(i), &v).unwrap();
+                    expected.push(WalRecord::Upsert {
+                        seq,
+                        id: VectorId(i),
+                        vector: v,
+                    });
+                }
+            }
             w.close().unwrap();
         }
+        let (hdr, recs, _) = WalReader::replay(&path, 4, DistanceKind::L2, false).unwrap();
+        assert_eq!(hdr.start_seq, 10);
+        assert_eq!(recs, expected);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
-        // Append torn tail bytes at EOF
+    #[test]
+    fn wal_torn_tail_every_byte_offset() {
+        let (dir, path) = temp_wal_path("torn_every_offset");
         {
-            let mut f = OpenOptions::new().append(true).open(&path).unwrap();
-            f.write_all(&[0x10, 0x00, 0x00, 0x00, 0xDE, 0xAD]).unwrap();
+            let w = WalWriter::create(&path, 3, DistanceKind::L2, 1, FsyncPolicy::Never).unwrap();
+            w.append_upsert(1, VectorId(1), &[1.0, 2.0, 3.0]).unwrap();
+            w.append_upsert(2, VectorId(2), &[4.0, 5.0, 6.0]).unwrap();
+            w.close().unwrap();
         }
+        let full = std::fs::read(&path).unwrap();
+        let rec_len = 4 + RECORD_META_SIZE + 3 * 4 + 4; // 40 bytes
+        let first_end = HEADER_SIZE + rec_len;
 
-        let (hdr, recs, _) = WalReader::replay(&path, 3, DistanceKind::L2, false).unwrap();
-        assert_eq!(hdr.start_seq, 1);
-        assert_eq!(recs.len(), 11);
-        assert_eq!(
-            recs[10],
-            WalRecord::Delete {
-                seq: 11,
-                id: VectorId(5)
-            }
-        );
-
+        for cut in (first_end + 1)..full.len() {
+            std::fs::write(&path, &full[..cut]).unwrap();
+            let (_, recs, final_len) = WalReader::replay(&path, 3, DistanceKind::L2, true).unwrap();
+            assert_eq!(recs.len(), 1, "cut={cut}");
+            assert_eq!(recs[0].seq(), 1);
+            assert_eq!(final_len, first_end as u64);
+            assert_eq!(std::fs::metadata(&path).unwrap().len(), first_end as u64);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn wal_mid_file_corruption_errors_unless_repair() {
-        let dir = std::env::temp_dir().join("vl_wal_test_mid_corrupt");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("wal-1.log");
-
+        let (dir, path) = temp_wal_path("mid_corrupt");
         {
             let w = WalWriter::create(&path, 2, DistanceKind::L2, 1, FsyncPolicy::Never).unwrap();
             w.append_upsert(1, VectorId(1), &[1.0, 2.0]).unwrap();
             w.append_upsert(2, VectorId(2), &[3.0, 4.0]).unwrap();
             w.close().unwrap();
         }
-
-        // Flip a byte in the first record's payload (after 24-byte header)
         {
             let mut data = std::fs::read(&path).unwrap();
             data[30] ^= 0xFF;
             std::fs::write(&path, &data).unwrap();
         }
-
         let err = WalReader::replay(&path, 2, DistanceKind::L2, false).unwrap_err();
         assert!(matches!(err, StorageError::CorruptWal { .. }));
 
-        // With repair = true, it truncates at the bad record
         let (_, recs, _) = WalReader::replay(&path, 2, DistanceKind::L2, true).unwrap();
         assert!(recs.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wal_exhaustive_single_byte_flip() {
+        let (dir, path) = temp_wal_path("exhaustive_flip");
+        let mut expected = Vec::new();
+        {
+            let w = WalWriter::create(&path, 2, DistanceKind::L2, 1, FsyncPolicy::Never).unwrap();
+            for i in 1..=10u64 {
+                if i % 4 == 0 {
+                    w.append_delete(i, VectorId(i)).unwrap();
+                    expected.push(WalRecord::Delete {
+                        seq: i,
+                        id: VectorId(i),
+                    });
+                } else {
+                    let v = vec![i as f32, -(i as f32)];
+                    w.append_upsert(i, VectorId(i), &v).unwrap();
+                    expected.push(WalRecord::Upsert {
+                        seq: i,
+                        id: VectorId(i),
+                        vector: v,
+                    });
+                }
+            }
+            w.close().unwrap();
+        }
+        let orig = std::fs::read(&path).unwrap();
+        for pos in 0..orig.len() {
+            let mut corrupted = orig.clone();
+            corrupted[pos] ^= 0x01;
+            std::fs::write(&path, &corrupted).unwrap();
+            let res = WalReader::replay(&path, 2, DistanceKind::L2, false);
+            if pos < HEADER_SIZE {
+                assert!(
+                    res.is_err(),
+                    "header flip at byte {pos} must return an error"
+                );
+            } else {
+                match res {
+                    Ok((_, recs, _)) => {
+                        assert!(recs.len() <= expected.len());
+                        assert_eq!(&recs[..], &expected[..recs.len()]);
+                    }
+                    Err(StorageError::CorruptWal { .. })
+                    | Err(StorageError::ChecksumMismatch { .. })
+                    | Err(StorageError::VersionMismatch { .. })
+                    | Err(StorageError::DimensionMismatch { .. })
+                    | Err(StorageError::MetricMismatch { .. }) => {}
+                    Err(other) => panic!("unexpected error at pos {pos}: {other:?}"),
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wal_bounds_and_invalid_lengths_and_kind() {
+        let (dir, path) = temp_wal_path("bounds");
+        let hdr = WalHeader {
+            version: WAL_VERSION,
+            metric: DistanceKind::L2,
+            dim: 2,
+            start_seq: 1,
+        };
+
+        // 1. payload_len = u32::MAX (must not allocate)
+        {
+            let mut buf = hdr.to_bytes().to_vec();
+            buf.extend_from_slice(&u32::MAX.to_le_bytes());
+            buf.extend_from_slice(&[0u8; 32]);
+            std::fs::write(&path, &buf).unwrap();
+            assert!(matches!(
+                WalReader::replay(&path, 2, DistanceKind::L2, false),
+                Err(StorageError::CorruptWal { .. })
+            ));
+        }
+
+        // 2. payload_len = 0
+        {
+            let mut buf = hdr.to_bytes().to_vec();
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            buf.extend_from_slice(&[0u8; 32]);
+            std::fs::write(&path, &buf).unwrap();
+            assert!(matches!(
+                WalReader::replay(&path, 2, DistanceKind::L2, false),
+                Err(StorageError::CorruptWal { .. })
+            ));
+        }
+
+        // 3. payload_len too small (< 20)
+        {
+            let mut buf = hdr.to_bytes().to_vec();
+            buf.extend_from_slice(&10u32.to_le_bytes());
+            buf.extend_from_slice(&[0u8; 32]);
+            std::fs::write(&path, &buf).unwrap();
+            assert!(matches!(
+                WalReader::replay(&path, 2, DistanceKind::L2, false),
+                Err(StorageError::CorruptWal { .. })
+            ));
+        }
+
+        // 4. Unknown kind byte with valid CRC
+        {
+            let mut buf = hdr.to_bytes().to_vec();
+            let mut frame = Vec::new();
+            frame.extend_from_slice(&(RECORD_META_SIZE as u32).to_le_bytes());
+            frame.extend_from_slice(&1u64.to_le_bytes());
+            frame.push(0x99); // unknown kind
+            frame.extend_from_slice(&[0u8; 3]);
+            frame.extend_from_slice(&1u64.to_le_bytes());
+            let crc = crc32_digest(&frame);
+            buf.extend_from_slice(&frame);
+            buf.extend_from_slice(&crc.to_le_bytes());
+            buf.push(0);
+            std::fs::write(&path, &buf).unwrap();
+            assert!(matches!(
+                WalReader::replay(&path, 2, DistanceKind::L2, false),
+                Err(StorageError::CorruptWal { .. })
+            ));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wal_header_validation_and_dim_mismatch() {
+        let (dir, path) = temp_wal_path("header_val");
+        let hdr = WalHeader {
+            version: WAL_VERSION,
+            metric: DistanceKind::L2,
+            dim: 3,
+            start_seq: 1,
+        };
+        let valid_hdr = hdr.to_bytes();
+
+        // Bad magic
+        let mut bad_magic = valid_hdr;
+        bad_magic[0] = b'X';
+        std::fs::write(&path, bad_magic).unwrap();
+        assert!(matches!(
+            WalReader::replay(&path, 3, DistanceKind::L2, false),
+            Err(StorageError::CorruptWal { .. })
+        ));
+
+        // Bad header CRC
+        let mut bad_crc = valid_hdr;
+        bad_crc[23] ^= 1;
+        std::fs::write(&path, bad_crc).unwrap();
+        assert!(matches!(
+            WalReader::replay(&path, 3, DistanceKind::L2, false),
+            Err(StorageError::CorruptWal { .. })
+        ));
+
+        // Wrong version (with valid CRC)
+        let mut wrong_ver = valid_hdr;
+        wrong_ver[4..6].copy_from_slice(&99u16.to_le_bytes());
+        let crc = crc32_digest(&wrong_ver[0..20]);
+        wrong_ver[20..24].copy_from_slice(&crc.to_le_bytes());
+        std::fs::write(&path, wrong_ver).unwrap();
+        assert!(matches!(
+            WalReader::replay(&path, 3, DistanceKind::L2, false),
+            Err(StorageError::VersionMismatch {
+                found: 99,
+                expected: 1
+            })
+        ));
+
+        // Dim mismatch against expected
+        std::fs::write(&path, valid_hdr).unwrap();
+        assert!(matches!(
+            WalReader::replay(&path, 4, DistanceKind::L2, false),
+            Err(StorageError::DimensionMismatch {
+                expected: 4,
+                got: 3
+            })
+        ));
+
+        // Record data length disagrees with header dim
+        let mut buf = valid_hdr.to_vec();
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&((RECORD_META_SIZE + 4) as u32).to_le_bytes());
+        frame.extend_from_slice(&1u64.to_le_bytes());
+        frame.push(KIND_UPSERT);
+        frame.extend_from_slice(&[0u8; 3]);
+        frame.extend_from_slice(&1u64.to_le_bytes());
+        frame.extend_from_slice(&1.0f32.to_le_bytes());
+        let rcrc = crc32_digest(&frame);
+        buf.extend_from_slice(&frame);
+        buf.extend_from_slice(&rcrc.to_le_bytes());
+        buf.push(0);
+        std::fs::write(&path, &buf).unwrap();
+        assert!(matches!(
+            WalReader::replay(&path, 3, DistanceKind::L2, false),
+            Err(StorageError::CorruptWal { .. })
+        ));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wal_reopen_and_append_after_torn_tail() {
+        let (dir, path) = temp_wal_path("reopen_append");
+        {
+            let w = WalWriter::create(&path, 2, DistanceKind::L2, 1, FsyncPolicy::Always).unwrap();
+            w.append_upsert(1, VectorId(1), &[1.0, 2.0]).unwrap();
+            w.append_upsert(2, VectorId(2), &[3.0, 4.0]).unwrap();
+            w.close().unwrap();
+        }
+        {
+            let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+            f.write_all(&[0x12, 0x00, 0x00, 0x00, 0xAA]).unwrap();
+        }
+        let (_, recs, _) = WalReader::replay(&path, 2, DistanceKind::L2, true).unwrap();
+        assert_eq!(recs.len(), 2);
+
+        {
+            let w = WalWriter::open_append(&path, 2, FsyncPolicy::Always).unwrap();
+            w.append_upsert(3, VectorId(3), &[5.0, 6.0]).unwrap();
+            w.close().unwrap();
+        }
+        let (_, recs2, _) = WalReader::replay(&path, 2, DistanceKind::L2, false).unwrap();
+        assert_eq!(recs2.len(), 3);
+        assert_eq!(recs2[2].seq(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wal_record_crc_covers_payload_len() {
+        let (dir, path) = temp_wal_path("crc_payload_len");
+        {
+            let w = WalWriter::create(&path, 2, DistanceKind::L2, 1, FsyncPolicy::Never).unwrap();
+            w.append_upsert(1, VectorId(1), &[1.0, 2.0]).unwrap();
+            w.close().unwrap();
+        }
+        let mut data = std::fs::read(&path).unwrap();
+        data[HEADER_SIZE] ^= 0x01;
+        std::fs::write(&path, &data).unwrap();
+        assert!(WalReader::replay(&path, 2, DistanceKind::L2, false).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wal_fsync_policies_and_interval_shutdown() {
+        let hdr = WalHeader {
+            version: WAL_VERSION,
+            metric: DistanceKind::L2,
+            dim: 2,
+            start_seq: 1,
+        };
+
+        let syncs_always = Arc::new(AtomicUsize::new(0));
+        let mock_a = MockStorageFile::new(
+            Arc::clone(&syncs_always),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let w_a = WalWriter::from_file(mock_a, hdr, 0, FsyncPolicy::Always, true).unwrap();
+        assert_eq!(syncs_always.load(AtomicOrdering::Acquire), 1);
+        w_a.append_upsert(1, VectorId(1), &[1.0, 2.0]).unwrap();
+        w_a.append_delete(2, VectorId(1)).unwrap();
+        assert_eq!(syncs_always.load(AtomicOrdering::Acquire), 3);
+
+        let syncs_never = Arc::new(AtomicUsize::new(0));
+        let mock_n = MockStorageFile::new(
+            Arc::clone(&syncs_never),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let w_n = WalWriter::from_file(mock_n, hdr, 0, FsyncPolicy::Never, true).unwrap();
+        w_n.append_upsert(1, VectorId(1), &[1.0, 2.0]).unwrap();
+        assert_eq!(syncs_never.load(AtomicOrdering::Acquire), 0);
+
+        let (dir, path) = temp_wal_path("interval_sync");
+        let w_i = Arc::new(
+            WalWriter::create(
+                &path,
+                2,
+                DistanceKind::L2,
+                1,
+                FsyncPolicy::Interval(Duration::from_millis(10)),
+            )
+            .unwrap(),
+        );
+        w_i.start_interval_sync();
+        w_i.append_upsert(1, VectorId(1), &[1.0, 2.0]).unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        w_i.close().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wal_error_injection_poisons_writer() {
+        let hdr = WalHeader {
+            version: WAL_VERSION,
+            metric: DistanceKind::L2,
+            dim: 2,
+            start_seq: 1,
+        };
+
+        let fail_write = Arc::new(AtomicBool::new(false));
+        let mock_w = MockStorageFile::new(
+            Arc::new(AtomicUsize::new(0)),
+            Arc::clone(&fail_write),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let writer = WalWriter::from_file(mock_w, hdr, 0, FsyncPolicy::Always, true).unwrap();
+        fail_write.store(true, AtomicOrdering::Release);
+        assert!(writer.append_upsert(1, VectorId(1), &[1.0, 2.0]).is_err());
+        fail_write.store(false, AtomicOrdering::Release);
+        assert!(matches!(
+            writer.append_upsert(2, VectorId(2), &[1.0, 2.0]),
+            Err(StorageError::Poisoned)
+        ));
+
+        let fail_sync = Arc::new(AtomicBool::new(false));
+        let mock_s = MockStorageFile::new(
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::clone(&fail_sync),
+        );
+        let writer_s = WalWriter::from_file(mock_s, hdr, 0, FsyncPolicy::Always, true).unwrap();
+        fail_sync.store(true, AtomicOrdering::Release);
+        assert!(writer_s.append_delete(1, VectorId(1)).is_err());
+        fail_sync.store(false, AtomicOrdering::Release);
+        assert!(matches!(
+            writer_s.append_delete(2, VectorId(2)),
+            Err(StorageError::Poisoned)
+        ));
+    }
+
+    #[test]
+    fn wal_concurrency_8_threads_1000_records_each() {
+        let (dir, path) = temp_wal_path("concurrency_8t");
+        let w =
+            Arc::new(WalWriter::create(&path, 2, DistanceKind::L2, 1, FsyncPolicy::Never).unwrap());
+        let next_seq = Arc::new(std::sync::atomic::AtomicU64::new(1));
+        let mut handles = Vec::new();
+        for t in 0..8u64 {
+            let w_c = Arc::clone(&w);
+            let seq_c = Arc::clone(&next_seq);
+            handles.push(std::thread::spawn(move || {
+                for i in 0..1000u64 {
+                    let seq = seq_c.fetch_add(1, AtomicOrdering::AcqRel);
+                    let id = VectorId(t * 1000 + i);
+                    w_c.append_upsert(seq, id, &[t as f32, i as f32]).unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        w.close().unwrap();
+
+        let (_, recs, _) = WalReader::replay(&path, 2, DistanceKind::L2, false).unwrap();
+        assert_eq!(recs.len(), 8000);
+        let mut seqs: Vec<u64> = recs.iter().map(|r| r.seq()).collect();
+        seqs.sort_unstable();
+        seqs.dedup();
+        assert_eq!(seqs.len(), 8000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    proptest! {
+        #[test]
+        fn prop_wal_roundtrip(ops in proptest::collection::vec(
+            (proptest::bool::ANY, 0u64..10000, proptest::collection::vec(-100.0f32..100.0f32, 4)),
+            0..50
+        )) {
+            let (dir, path) = temp_wal_path("proptest");
+            let mut expected = Vec::new();
+            {
+                let w = WalWriter::create(&path, 4, DistanceKind::L2, 1, FsyncPolicy::Never).unwrap();
+                for (idx, (is_del, id, vec)) in ops.into_iter().enumerate() {
+                    let seq = (idx + 1) as u64;
+                    if is_del {
+                        w.append_delete(seq, VectorId(id)).unwrap();
+                        expected.push(WalRecord::Delete { seq, id: VectorId(id) });
+                    } else {
+                        w.append_upsert(seq, VectorId(id), &vec).unwrap();
+                        expected.push(WalRecord::Upsert { seq, id: VectorId(id), vector: vec });
+                    }
+                }
+                w.close().unwrap();
+            }
+            let (_, recs, _) = WalReader::replay(&path, 4, DistanceKind::L2, false).unwrap();
+            prop_assert_eq!(recs, expected);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }
