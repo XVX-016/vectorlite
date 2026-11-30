@@ -5,6 +5,9 @@ on:
     branches: ["main", "phase-*"]
   pull_request:
     branches: ["main"]
+  workflow_dispatch:
+  schedule:
+    - cron: "0 3 * * *"
 
 env:
   CARGO_TERM_COLOR: always
@@ -78,3 +81,38 @@ jobs:
 
       - name: Run tests (includes NEON property tests)
         run: cargo test --locked --all
+
+  # -------------------------------------------------------------------- Miri --
+  miri:
+    name: miri concurrent smoke test (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust nightly with miri
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+
+      - name: Run Miri on tiny concurrent test (16 seeds)
+        env:
+          MIRIFLAGS: "-Zmiri-many-seeds=0..16"
+        run: cargo +nightly miri test --locked -p vl-index --lib miri_concurrent_smoke_test
+
+  # --------------------------------------------------------- Full Stress Test --
+  stress:
+    name: full concurrent stress test (ubuntu-latest)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run full 20-loop concurrent stress test
+        env:
+          VL_STRESS_LOOPS: "20"
+        run: cargo test --locked -p vl-index --lib concurrent_stress_test_20_loops

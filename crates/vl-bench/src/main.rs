@@ -15,6 +15,33 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+#[cfg(all(feature = "lock-stats", not(feature = "mimalloc")))]
+mod alloc_counter {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    pub struct CountingAlloc;
+    pub static ALLOC_COUNT: AtomicU64 = AtomicU64::new(0);
+
+    // SAFETY: Delegates directly to `std::alloc::System` and only increments an atomic counter.
+    unsafe impl GlobalAlloc for CountingAlloc {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+            System.alloc(layout)
+        }
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            System.dealloc(ptr, layout)
+        }
+    }
+
+    #[global_allocator]
+    static GLOBAL: CountingAlloc = CountingAlloc;
+}
+
 use clap::{Parser, ValueEnum};
 use rayon::prelude::*;
 use vl_bench::harness::{
@@ -423,11 +450,41 @@ fn main() -> anyhow::Result<()> {
                 .enumerate()
                 .map(|(id, vec)| (VectorId(id as u64), vec.clone()))
                 .collect();
+            #[cfg(all(feature = "lock-stats", not(feature = "mimalloc")))]
+            let allocs_before =
+                alloc_counter::ALLOC_COUNT.load(std::sync::atomic::Ordering::Relaxed);
             let par_build_start = Instant::now();
             pool.install(|| index.insert_batch_parallel(&items))?;
             let build_time_secs = par_build_start.elapsed().as_secs_f64();
+            #[cfg(all(feature = "lock-stats", not(feature = "mimalloc")))]
+            let allocs_delta = alloc_counter::ALLOC_COUNT
+                .load(std::sync::atomic::Ordering::Relaxed)
+                - allocs_before;
             let index_memory_bytes = index.memory_bytes();
-            println!("Built ConcurrentHnswIndex in {build_time_secs:.2}s.");
+            println!(
+                "Built ConcurrentHnswIndex in {build_time_secs:.2}s | index_memory: {:.2} MB ({index_memory_bytes} bytes).",
+                index_memory_bytes as f64 / (1024.0 * 1024.0)
+            );
+            #[cfg(feature = "lock-stats")]
+            {
+                let ls = index.lock_stats();
+                println!(
+                    "[lock-stats] node_lock: {} acq, {:.3}s total wait (top_layer: {} acq, {:.3}s wait) | ep_read: {} acq, {:.3}s wait | ep_write: {} acq, {:.3}s wait",
+                    ls.node_lock_acquires,
+                    ls.node_lock_wait_ns as f64 / 1e9,
+                    ls.top_layer_node_lock_acquires,
+                    ls.top_layer_node_lock_wait_ns as f64 / 1e9,
+                    ls.ep_read_acquires,
+                    ls.ep_read_wait_ns as f64 / 1e9,
+                    ls.ep_write_acquires,
+                    ls.ep_write_wait_ns as f64 / 1e9,
+                );
+            }
+            #[cfg(all(feature = "lock-stats", not(feature = "mimalloc")))]
+            println!(
+                "[alloc-stats] total_allocs={allocs_delta}, allocs_per_insert={:.2}",
+                allocs_delta as f64 / items.len() as f64
+            );
 
             for ef in ef_list {
                 let mut index_params = BTreeMap::new();

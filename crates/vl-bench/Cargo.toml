@@ -6,6 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 description = "VectorLite benchmark harness: dataset loaders, recall and latency measurement."
 
+[features]
+lock-stats = ["vl-index/lock-stats"]
+mimalloc = ["dep:mimalloc"]
+
 [dependencies]
 anyhow = { workspace = true }
 thiserror = { workspace = true }
@@ -19,6 +23,7 @@ hdrhistogram = "7"
 rayon = "1"
 sysinfo = "0.32"
 time = { version = "0.3", features = ["formatting"] }
+mimalloc = { version = "0.1", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_ProcessStatus", "Win32_System_Threading"] }
