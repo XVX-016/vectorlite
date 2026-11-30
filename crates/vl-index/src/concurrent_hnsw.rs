@@ -400,6 +400,9 @@ impl ConcurrentHnswIndex {
                 }
             }
         } else if let Some(upper) = self.upper_layers[idx].get() {
+            if layer > upper.counts.len() {
+                return;
+            }
             let count =
                 (upper.counts[layer - 1].load(Ordering::Acquire) as usize).min(self.config.m);
             let start = (layer - 1) * self.config.m;
@@ -801,6 +804,16 @@ impl GraphView for ConcurrentHnswIndex {
     #[inline]
     fn external_id(&self, internal_id: u32) -> VectorId {
         VectorId(self.ids[internal_id as usize].load(Ordering::Acquire))
+    }
+
+    #[inline]
+    fn m0(&self) -> usize {
+        self.config.m0
+    }
+
+    #[inline]
+    fn m(&self) -> usize {
+        self.config.m
     }
 }
 

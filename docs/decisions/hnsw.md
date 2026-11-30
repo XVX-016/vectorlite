@@ -103,3 +103,8 @@ Recall is unchanged within noise across all thread counts.
 | `vectors` (`VectorArena`) | `Box<[UnsafeCell<f32>]>` | Only the single writer thread that uniquely claimed `slot` via `next_id.fetch_add(1, AcqRel)` writes `slot * dim .. (slot + 1) * dim` once before publication. Immutable thereafter. | Writer: `node_meta[slot].published.store(1, Ordering::Release)`. Reader: `node_meta[slot].published.load(Ordering::Acquire) == 1` (or transitive `Acquire` on `entry_point` / neighbor lists, which are only linked after publication). |
 | `upper_layers[slot]` | `OnceLock<UpperLayerStorage>` | Only the single writer thread that claimed `slot` calls `set(...)` once when `level > 0`, before publication. | `OnceLock::set` / `OnceLock::get` internal `Release`/`Acquire` + `node_meta[slot].published.store(1, Ordering::Release)` / `load(Ordering::Acquire)`. |
 | `dim`, `max_elements`, `distance`, `metric`, `kernel`, `config` | Plain values / `Arc<dyn Distance>` / fn pointer | Initialized once in `ConcurrentHnswIndex::new()`; never mutated. | Immutable after construction; safely shared across threads. |
+
+
+## Known Issue: Step 3d Allocation Cost (Deferred)
+
+The O(N)-per-insert allocation cost in `ConcurrentHnswIndex` (Step 3d) is deferred. Phase 4 caps the memtable at ~100k vectors, where a 1-thread build takes ~40 s and scales normally.

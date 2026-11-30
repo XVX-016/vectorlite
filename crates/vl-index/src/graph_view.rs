@@ -35,6 +35,17 @@ pub trait GraphView: Send + Sync {
 
     /// Map an internal node ID to its external [`VectorId`].
     fn external_id(&self, internal_id: u32) -> VectorId;
+
+    /// Layer-0 neighbor capacity (`M0 = 2 * M`). Used by the segment writer to
+    /// store the correct row stride. Returns 0 if the graph is empty.
+    fn m0(&self) -> usize {
+        0
+    }
+
+    /// Upper-layer neighbor capacity (`M`). Returns 0 if the graph is empty.
+    fn m(&self) -> usize {
+        0
+    }
 }
 
 #[inline]
