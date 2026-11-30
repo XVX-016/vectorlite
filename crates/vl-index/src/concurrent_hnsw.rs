@@ -21,6 +21,7 @@ use rayon::prelude::*;
 use vl_core::kernels::{resolve_kernel, DistanceKernelFn};
 use vl_core::{CoreError, Distance, DistanceKind, VectorId};
 
+use crate::graph_view::{search_graph_raw, GraphView};
 use crate::hnsw::{HnswConfig, SearchScratch};
 use crate::{IndexError, SearchIndex};
 
@@ -711,9 +712,9 @@ impl ConcurrentHnswIndex {
         ef_search: usize,
     ) -> Result<Vec<(VectorId, f32)>, IndexError> {
         let ep_snapshot = self.read_ep();
-        let Some((mut curr_obj, max_lvl)) = ep_snapshot else {
+        if ep_snapshot.is_none() {
             return Err(IndexError::Empty);
-        };
+        }
         if query.len() != self.dim {
             return Err(IndexError::Core(CoreError::DimensionMismatch {
                 expected: self.dim,
@@ -741,22 +742,9 @@ impl ConcurrentHnswIndex {
             let q_slice: &[f32] = taken_buf.as_deref().unwrap_or(query);
 
             let mut nb_buf = Vec::new();
-            let mut curr_dist = self.dist_to_node(q_slice, curr_obj);
-            for lc in (1..=max_lvl).rev() {
-                curr_obj =
-                    self.greedy_search_layer(q_slice, curr_obj, &mut curr_dist, lc, &mut nb_buf);
-            }
-
             let ef = ef_search.max(k);
-            let layer0_res = self.search_layer_internal(
-                q_slice,
-                curr_obj,
-                ef,
-                0,
-                self.len(),
-                &mut scratch,
-                &mut nb_buf,
-            );
+            let layer0_res =
+                search_graph_raw(self, self.kernel, q_slice, ef, &mut scratch, &mut nb_buf);
             if let Some(b) = taken_buf.take() {
                 scratch.query_buf = b;
             }
@@ -764,9 +752,9 @@ impl ConcurrentHnswIndex {
             let mut out: Vec<(VectorId, f32)> = layer0_res
                 .into_iter()
                 .take(k)
-                .map(|(d, nid)| {
+                .map(|(nid, d)| {
                     let ext_id = VectorId(self.ids[nid as usize].load(Ordering::Acquire));
-                    (ext_id, d.into_inner())
+                    (ext_id, d)
                 })
                 .collect();
             out.sort_unstable_by(|a, b| {
@@ -776,6 +764,43 @@ impl ConcurrentHnswIndex {
             });
             Ok(out)
         })
+    }
+}
+
+impl GraphView for ConcurrentHnswIndex {
+    #[inline]
+    fn dim(&self) -> usize {
+        self.dim
+    }
+
+    #[inline]
+    fn metric(&self) -> DistanceKind {
+        self.metric
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        ConcurrentHnswIndex::len(self)
+    }
+
+    #[inline]
+    fn entry_point(&self) -> Option<(u32, usize)> {
+        self.read_ep()
+    }
+
+    #[inline]
+    fn vector(&self, internal_id: u32) -> &[f32] {
+        self.vec_slice(internal_id)
+    }
+
+    #[inline]
+    fn neighbors(&self, layer: usize, internal_id: u32, out: &mut Vec<u32>) {
+        self.read_neighbors(internal_id, layer, out);
+    }
+
+    #[inline]
+    fn external_id(&self, internal_id: u32) -> VectorId {
+        VectorId(self.ids[internal_id as usize].load(Ordering::Acquire))
     }
 }
 

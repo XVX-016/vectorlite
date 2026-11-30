@@ -6,10 +6,12 @@
 
 pub mod brute_force;
 pub mod concurrent_hnsw;
+pub mod graph_view;
 pub mod hnsw;
 
 pub use brute_force::BruteForceIndex;
 pub use concurrent_hnsw::ConcurrentHnswIndex;
+pub use graph_view::{greedy_search_layer, search_graph_raw, search_layer, GraphView};
 pub use hnsw::{HnswConfig, HnswIndex, SearchScratch, SearchTrace};
 use vl_core::{DistanceKind, VectorId};
 
