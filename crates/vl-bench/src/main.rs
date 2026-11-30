@@ -461,7 +461,10 @@ fn main() -> anyhow::Result<()> {
                 .load(std::sync::atomic::Ordering::Relaxed)
                 - allocs_before;
             let index_memory_bytes = index.memory_bytes();
-            println!("Built ConcurrentHnswIndex in {build_time_secs:.2}s.");
+            println!(
+                "Built ConcurrentHnswIndex in {build_time_secs:.2}s | index_memory: {:.2} MB ({index_memory_bytes} bytes).",
+                index_memory_bytes as f64 / (1024.0 * 1024.0)
+            );
             #[cfg(feature = "lock-stats")]
             {
                 let ls = index.lock_stats();
