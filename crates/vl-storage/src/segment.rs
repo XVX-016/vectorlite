@@ -955,6 +955,20 @@ impl SegmentReader {
         self.hdr.count
     }
 
+    /// Return all tombstoned `VectorId`s stored in this segment.
+    pub fn tombstones(&self) -> Vec<VectorId> {
+        let len = self.hdr.tombstone_len;
+        if len == 0 {
+            return Vec::new();
+        }
+        let bytes = self.data.as_bytes();
+        let start = self.hdr.off_tombstone;
+        bytes[start..start + len * 8]
+            .chunks_exact(8)
+            .map(|c| VectorId(u64::from_le_bytes(c.try_into().unwrap())))
+            .collect()
+    }
+
     // ── Point lookup ──────────────────────────────────────────────────────────
 
     /// Look up the state of an external `VectorId` in this segment.
@@ -1011,12 +1025,48 @@ impl SegmentReader {
             match slot.cmp(&id.0) {
                 std::cmp::Ordering::Equal => {
                     // Node array: u32[count] at off_id_index + count*8 (padded).
+                    // An id may appear multiple times if upserted repeatedly in
+                    // the same memtable; scan adjacent equal entries for a live one.
                     let nodes_start = ids_end;
-                    let node = u32::from_le_bytes(
-                        bytes[nodes_start + mid * 4..nodes_start + mid * 4 + 4]
-                            .try_into()
-                            .unwrap_or([0; 4]),
-                    );
+                    let read_node = |idx: usize| -> u32 {
+                        u32::from_le_bytes(
+                            bytes[nodes_start + idx * 4..nodes_start + idx * 4 + 4]
+                                .try_into()
+                                .unwrap(),
+                        )
+                    };
+                    let node = read_node(mid);
+                    if self.alive_bit(node) {
+                        return Some(node);
+                    }
+                    let mut left = mid;
+                    while left > 0 {
+                        left -= 1;
+                        let s = u64::from_le_bytes(
+                            id_bytes[left * 8..left * 8 + 8].try_into().unwrap(),
+                        );
+                        if s != id.0 {
+                            break;
+                        }
+                        let n = read_node(left);
+                        if self.alive_bit(n) {
+                            return Some(n);
+                        }
+                    }
+                    let mut right = mid + 1;
+                    while right < count {
+                        let s = u64::from_le_bytes(
+                            id_bytes[right * 8..right * 8 + 8].try_into().unwrap(),
+                        );
+                        if s != id.0 {
+                            break;
+                        }
+                        let n = read_node(right);
+                        if self.alive_bit(n) {
+                            return Some(n);
+                        }
+                        right += 1;
+                    }
                     return Some(node);
                 }
                 std::cmp::Ordering::Less => lo = mid + 1,
@@ -1150,6 +1200,10 @@ impl SegmentReader {
         let payload_off = u64::from_le_bytes(bytes[off_slot..off_slot + 8].try_into().unwrap());
         if payload_off == u64::MAX {
             return; // node has no upper layers
+        }
+        let node_lvl = bytes[hdr.off_levels + internal_id as usize] as usize;
+        if layer > node_lvl {
+            return;
         }
 
         // The payload blob starts right after the offset table.

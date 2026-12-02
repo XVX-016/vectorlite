@@ -596,30 +596,50 @@ impl IdLookupExt for SegmentReader {
 
 // ─── Test 1b: segment timing benchmark (not a bench, just a timing smoke test) ─
 
-/// Confirm that a 1000-node segment writes and opens in a reasonable time.
-/// This is a smoke test, not a performance claim.
+/// Confirm that a 100k-node segment writes, opens, and queries cleanly.
 #[test]
-#[ignore = "run manually with --include-ignored for timing data"]
+#[ignore = "run manually with --release --include-ignored for 100k timing data"]
 fn test_segment_write_open_timing() {
     use std::time::Instant;
     let dim = 128;
-    let count = 1000;
+    let count = 100_000;
     let dir = tmp_dir();
-    let idx = build_index(dim, count);
+    let cfg = HnswConfig::new(16, 200, 50, 42);
+    let idx = ConcurrentHnswIndex::new(dim, Arc::new(L2Distance), cfg, count);
+    let items: Vec<(VectorId, Vec<f32>)> = (0..count)
+        .map(|i| {
+            let v: Vec<f32> = (0..dim)
+                .map(|d| ((i * 7 + d) % 100) as f32 * 0.01)
+                .collect();
+            (VectorId(i as u64), v)
+        })
+        .collect();
+    idx.insert_batch_parallel(&items).expect("parallel insert");
+
     let alive = build_alive_bitmap(&idx, &[]);
     let path = dir.path().join("segment-timing.seg");
 
     let t0 = Instant::now();
-    write_segment(&idx, &alive, &[], 9999, 1, &path).unwrap();
+    write_segment(&idx, &alive, &[], 99999, 1, &path).unwrap();
     let write_ms = t0.elapsed().as_millis();
+    let file_size = std::fs::metadata(&path).unwrap().len();
 
     let t1 = Instant::now();
-    let _ = SegmentReader::open(&path, 1, VerifyMode::Headers).unwrap();
+    let _r_hdr = SegmentReader::open(&path, 1, VerifyMode::Headers).unwrap();
     let open_hdr_ms = t1.elapsed().as_millis();
 
     let t2 = Instant::now();
-    let _ = SegmentReader::open(&path, 1, VerifyMode::Full).unwrap();
+    let r_full = SegmentReader::open(&path, 1, VerifyMode::Full).unwrap();
     let open_full_ms = t2.elapsed().as_millis();
 
-    println!("count={count} dim={dim}: write={write_ms}ms open_hdr={open_hdr_ms}ms open_full={open_full_ms}ms");
+    let query: Vec<f32> = vec![0.5; dim];
+    let t3 = Instant::now();
+    let res = r_full.search(&query, 10, 40);
+    let first_query_us = t3.elapsed().as_micros();
+    assert_eq!(res.len(), 10);
+
+    println!(
+        "count={count} dim={dim}: write={write_ms}ms open_hdr={open_hdr_ms}ms open_full={open_full_ms}ms first_query={first_query_us}us size={file_size}B ({:.2} MB)",
+        file_size as f64 / (1024.0 * 1024.0)
+    );
 }
