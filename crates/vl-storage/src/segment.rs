@@ -461,6 +461,33 @@ pub fn write_segment(
     }
 
     // Section 9 – ID Index.
+    // Assert write-time invariants: id_index is sorted ascending by VectorId,
+    // and each VectorId has at most one node with its alive bit set.
+    for w in id_index.windows(2) {
+        assert!(w[0].0 <= w[1].0, "id_index must be sorted ascending");
+    }
+    {
+        let is_alive = |node: u32| -> bool {
+            let word = (node as usize) / 64;
+            let bit = (node as usize) % 64;
+            alive.get(word).is_some_and(|w| (w >> bit) & 1 != 0)
+        };
+        let mut i = 0;
+        while i < id_index.len() {
+            let id = id_index[i].0;
+            let mut alive_count = 0usize;
+            while i < id_index.len() && id_index[i].0 == id {
+                if is_alive(id_index[i].1) {
+                    alive_count += 1;
+                }
+                i += 1;
+            }
+            assert!(
+                alive_count <= 1,
+                "VectorId({id}) has {alive_count} alive nodes in segment"
+            );
+        }
+    }
     write_padding_to!(off_id_index);
     {
         let mut idx_data = Vec::with_capacity(id_index_data_len);
@@ -919,6 +946,40 @@ impl SegmentReader {
         {
             let id_data_len = count * 8 + align_up(count * 4, SECTION_ALIGN);
             check_section!(hdr.off_id_index, id_data_len, "id_index");
+
+            // Verify id_index invariants: sorted ascending by VectorId, and
+            // each VectorId has at most one alive node.
+            let ids_start = hdr.off_id_index;
+            let nodes_start = ids_start + count * 8;
+            let mut prev_id: Option<u64> = None;
+            let mut alive_for_cur = 0usize;
+            for idx in 0..count {
+                let cur_id = u64::from_le_bytes(
+                    bytes[ids_start + idx * 8..ids_start + idx * 8 + 8]
+                        .try_into()
+                        .unwrap(),
+                );
+                let node = u32::from_le_bytes(
+                    bytes[nodes_start + idx * 4..nodes_start + idx * 4 + 4]
+                        .try_into()
+                        .unwrap(),
+                );
+                if let Some(p) = prev_id {
+                    if cur_id < p {
+                        return Err(corrupt!("id_index:unsorted"));
+                    }
+                    if cur_id != p {
+                        alive_for_cur = 0;
+                    }
+                }
+                prev_id = Some(cur_id);
+                if self.alive_bit(node) {
+                    alive_for_cur += 1;
+                    if alive_for_cur > 1 {
+                        return Err(corrupt!("id_index:multiple_alive"));
+                    }
+                }
+            }
         }
 
         // Footer: verify footer_crc covers section_crcs.

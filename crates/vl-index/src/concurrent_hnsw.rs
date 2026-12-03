@@ -1069,6 +1069,128 @@ mod tests {
         run_concurrent_siftsmall_recall(None, None);
     }
 
+    #[test]
+    #[ignore = "manual recall vs thread-count measurement"]
+    fn measure_concurrent_recall_by_threads() {
+        fn read_fvecs_local(path: &std::path::Path, limit: Option<usize>) -> Vec<Vec<f32>> {
+            use std::io::Read;
+            let bytes = std::fs::read(path).unwrap();
+            let mut cur = &bytes[..];
+            let mut out = Vec::new();
+            while !cur.is_empty() {
+                if let Some(n) = limit {
+                    if out.len() >= n {
+                        break;
+                    }
+                }
+                let mut db = [0u8; 4];
+                cur.read_exact(&mut db).unwrap();
+                let d = i32::from_le_bytes(db) as usize;
+                let mut v = Vec::with_capacity(d);
+                for _ in 0..d {
+                    let mut fb = [0u8; 4];
+                    cur.read_exact(&mut fb).unwrap();
+                    v.push(f32::from_le_bytes(fb));
+                }
+                out.push(v);
+            }
+            out
+        }
+
+        let datasets = [
+            (
+                "10k",
+                "../../data/siftsmall/siftsmall_base.fvecs",
+                "../../data/siftsmall/siftsmall_query.fvecs",
+                10_000usize,
+                100usize,
+            ),
+            (
+                "100k",
+                "../../data/sift/sift_base.fvecs",
+                "../../data/sift/sift_query.fvecs",
+                100_000usize,
+                100usize,
+            ),
+        ];
+
+        for (label, base_rel, query_rel, n_base, n_query) in datasets {
+            let base = read_fvecs_local(std::path::Path::new(base_rel), Some(n_base));
+            let queries = read_fvecs_local(std::path::Path::new(query_rel), Some(n_query));
+            let dim = base[0].len();
+            let cfg = HnswConfig::new(16, 200, 100, 42);
+            let items: Vec<(VectorId, Vec<f32>)> = base
+                .iter()
+                .enumerate()
+                .map(|(i, v)| (VectorId(i as u64), v.clone()))
+                .collect();
+
+            let mut bf = BruteForceIndex::new(dim, Arc::new(L2Distance));
+            let mut st = HnswIndex::new(dim, Arc::new(L2Distance), cfg);
+            for (id, v) in &items {
+                bf.insert(*id, v.clone()).unwrap();
+                st.insert(*id, v.clone()).unwrap();
+            }
+            let k = 10;
+            let gts: Vec<HashSet<VectorId>> = queries
+                .iter()
+                .map(|q| {
+                    bf.search(q, k)
+                        .unwrap()
+                        .into_iter()
+                        .map(|(id, _)| id)
+                        .collect()
+                })
+                .collect();
+            let st_recall: f64 = queries
+                .iter()
+                .zip(gts.iter())
+                .map(|(q, gt)| {
+                    st.search_with_ef(q, k, 100)
+                        .unwrap()
+                        .iter()
+                        .filter(|(id, _)| gt.contains(id))
+                        .count() as f64
+                        / k as f64
+                })
+                .sum::<f64>()
+                / queries.len() as f64;
+            println!("[{label}] HnswIndex (ST) recall@10 = {st_recall:.4}");
+
+            for threads in [1usize, 2, 4, 8, 32] {
+                let mut sum = 0.0;
+                for _ in 0..5 {
+                    let conc =
+                        ConcurrentHnswIndex::new(dim, Arc::new(L2Distance), cfg, items.len());
+                    let pool = rayon::ThreadPoolBuilder::new()
+                        .num_threads(threads)
+                        .build()
+                        .unwrap();
+                    pool.install(|| conc.insert_batch_parallel(&items).unwrap());
+                    let r: f64 = queries
+                        .iter()
+                        .zip(gts.iter())
+                        .map(|(q, gt)| {
+                            conc.search_with_ef(q, k, 100)
+                                .unwrap()
+                                .iter()
+                                .filter(|(id, _)| gt.contains(id))
+                                .count() as f64
+                                / k as f64
+                        })
+                        .sum::<f64>()
+                        / queries.len() as f64;
+                    sum += r;
+                }
+                let avg = sum / 5.0;
+                println!(
+                    "[{label}] ConcurrentHnswIndex threads={threads:2} avg_recall@10={avg:.4} (diff={:+.4})",
+                    avg - st_recall
+                );
+            }
+        }
+    }
+
     fn run_concurrent_siftsmall_recall(max_base: Option<usize>, max_queries: Option<usize>) {
         let base_path = std::path::Path::new("../../data/siftsmall/siftsmall_base.fvecs");
         let query_path = std::path::Path::new("../../data/siftsmall/siftsmall_query.fvecs");

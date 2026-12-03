@@ -126,7 +126,7 @@ Every typed section is **8-byte aligned** (`vectors` is **32-byte aligned**). Pa
 - **Section 6 — Entry Point:** `[entry_node: u32][entry_level: u32]` (8-byte aligned) + 4B `section_crc`.
 - **Section 7 — Tombstones (optional):** `u64[tombstone_len]` sorted ascending (8-byte aligned) + 4B `section_crc`.
 - **Section 8 — Alive Bitmap:** `u64[(count + 63) / 64]` bitset (8-byte aligned) + 4B `section_crc`. Bit `i` is `1` iff internal node `i` is the latest live version of its `VectorId` in this segment.
-- **Section 9 — ID Index:** `[(u64, u32); count]` sorted by `VectorId` ascending (or `(u64, u32)` packed as 12B/16B; 8-byte aligned) + 4B `section_crc`. Enables `O(log N)` `get(id)` and newest-wins checks.
+- **Section 9 — ID Index:** `u64[count]` (`VectorId`s, sorted ascending) followed by `u32[count]` (internal node IDs, padded to 8B) + 4B `section_crc`. Enables `O(log N)` `get(id)` and newest-wins checks. Multiple entries with the same `VectorId` may appear if the ID was upserted multiple times in the same memtable; **invariant:** `id_index` is sorted ascending by `VectorId`, and each `VectorId` has at most one node with its `alive` bit set.
 - **Footer (8 bytes):** `[footer_crc: u32][magic_tail: u32]` where `footer_crc` is CRC32 of all `section_crc` values concatenated.
 
 > [!WARNING]

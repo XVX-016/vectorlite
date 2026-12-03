@@ -104,7 +104,7 @@ fn test_model_based_randomized() {
         let mut col = Collection::open(dir.path(), cfg(dim, DistanceKind::L2, 8)).unwrap();
 
         for step in 0..80 {
-            let op = rng.gen_range(10);
+            let op = rng.gen_range(11);
             let id = VectorId(rng.gen_range(20) as u64);
             match op {
                 0..=5 => {
@@ -119,9 +119,15 @@ fn test_model_based_randomized() {
                 8 => {
                     col.seal().unwrap();
                 }
-                _ => {
+                9 => {
                     // Close and reopen.
                     col.close().unwrap();
+                    col = Collection::open(dir.path(), cfg(dim, DistanceKind::L2, 8)).unwrap();
+                    assert_matches_model(&col, &model, dim);
+                }
+                _ => {
+                    // Crash (drop without close) and reopen via WAL replay.
+                    drop(col);
                     col = Collection::open(dir.path(), cfg(dim, DistanceKind::L2, 8)).unwrap();
                     assert_matches_model(&col, &model, dim);
                 }
@@ -420,4 +426,24 @@ fn test_round_trip_metrics_and_siftsmall_recall() {
         }
         col2.close().unwrap();
     }
+}
+
+#[test]
+fn test_seal_updates_manifest_wal_generation_and_deletes_old_wal() {
+    let dir = tmp_dir();
+    let col = Collection::open(dir.path(), cfg(4, DistanceKind::L2, 16)).unwrap();
+    col.upsert(VectorId(1), vec![1.0, 2.0, 3.0, 4.0]).unwrap();
+    assert!(dir.path().join("wal-1.log").exists());
+    col.seal().unwrap();
+    let manifest = vl_storage::manifest::Manifest::read(dir.path())
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        manifest.wal_generation, 2,
+        "manifest wal_generation must advance after seal"
+    );
+    assert!(
+        !dir.path().join("wal-1.log").exists(),
+        "old WAL must be deleted after seal"
+    );
 }

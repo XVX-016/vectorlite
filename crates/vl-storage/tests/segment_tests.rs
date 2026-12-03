@@ -144,7 +144,8 @@ fn test_node_by_node_equality_duplicate_ids() {
 // ─── Test 2: exhaustive single-byte flip ─────────────────────────────────────
 
 /// Flip every byte of a small segment file one at a time (Full mode).
-/// Each case must return Ok or a clear error — never panic, never wrong data.
+/// Non-padding bytes must return Err; padding bytes must return Ok with
+/// contents identical to the original.
 #[test]
 fn test_exhaustive_single_byte_flip() {
     let dim = 4;
@@ -154,20 +155,69 @@ fn test_exhaustive_single_byte_flip() {
     let path = write_seg(&idx, dir.path());
     let good_bytes = std::fs::read(&path).unwrap();
     let len = good_bytes.len();
+    let good_reader = SegmentReader::from_bytes(good_bytes.clone(), 1, VerifyMode::Full).unwrap();
+
+    // Derive covered (non-padding) byte ranges from the writer layout.
+    let mut covered = vec![false; len];
+    let mut mark = |start: usize, end: usize| {
+        for b in &mut covered[start..end.min(len)] {
+            *b = true;
+        }
+    };
+    let u64_at =
+        |off: usize| u64::from_le_bytes(good_bytes[off..off + 8].try_into().unwrap()) as usize;
+    let u32_at =
+        |off: usize| u32::from_le_bytes(good_bytes[off..off + 4].try_into().unwrap()) as usize;
+    let m0 = u32_at(20);
+    let off_vectors = u64_at(32);
+    let off_ids = u64_at(40);
+    let off_levels = u64_at(48);
+    let off_l0_nb = u64_at(56);
+    let off_upper_nb = u64_at(64);
+    let off_entry = u64_at(72);
+    let tombstone_len = u64_at(80);
+    let off_tombstone = u64_at(88);
+    let off_alive = u64_at(96);
+    let off_id_index = u64_at(104);
+
+    mark(0, 144); // Header (144 bytes)
+    mark(off_vectors, off_vectors + count * dim * 4 + 4);
+    mark(off_ids, off_ids + count * 8 + 4);
+    mark(off_levels, off_levels + count + 4);
+    mark(off_l0_nb, off_l0_nb + count * (m0 + 1) * 4 + 4);
+    // Upper-layer neighbors: upper_data_len is 8-byte aligned, plus 4-byte CRC,
+    // leaving 4 bytes of alignment padding before off_entry.
+    mark(off_upper_nb, off_entry - 4);
+    mark(off_entry, off_entry + 8 + 4);
+    if tombstone_len > 0 {
+        mark(off_tombstone, off_tombstone + tombstone_len * 8 + 4);
+    }
+    mark(off_alive, off_alive + count.div_ceil(64) * 8 + 4);
+    mark(
+        off_id_index,
+        off_id_index + count * 8 + (count * 4).div_ceil(8) * 8 + 4,
+    );
+    mark(len - 8, len); // Footer (8 bytes)
 
     for flip_pos in 0..len {
         let mut corrupt = good_bytes.clone();
         corrupt[flip_pos] ^= 0xFF;
 
-        // Must not panic.
-        let result = SegmentReader::from_bytes(corrupt.clone(), 1, VerifyMode::Full);
-        // If it opened, all data must be internally consistent (no wrong live data).
-        if let Ok(reader) = result {
-            // Basic sanity: count must match.
-            assert_eq!(reader.count(), count);
-            // Don't further verify data since the flip might be in padding.
+        let result = SegmentReader::from_bytes(corrupt, 1, VerifyMode::Full);
+        if covered[flip_pos] {
+            assert!(
+                result.is_err(),
+                "non-padding byte at {flip_pos} should fail Full verification"
+            );
+        } else {
+            let reader = result
+                .unwrap_or_else(|e| panic!("padding byte at {flip_pos} should succeed, got {e:?}"));
+            assert_eq!(reader.count(), good_reader.count());
+            for i in 0..count as u32 {
+                assert_eq!(reader.external_id(i), good_reader.external_id(i));
+                assert_eq!(reader.vector(i), good_reader.vector(i));
+            }
         }
-        // If it errored, that's also fine — just must not panic.
     }
 }
 
@@ -191,24 +241,37 @@ proptest! {
         let good_bytes = std::fs::read(&path).unwrap();
         let file_len = good_bytes.len();
 
+        let good_reader = SegmentReader::from_bytes(good_bytes.clone(), 1, VerifyMode::Full).unwrap();
+        let assert_identical = |r: SegmentReader| {
+            assert_eq!(r.count(), good_reader.count());
+            for i in 0..count as u32 {
+                assert_eq!(r.external_id(i), good_reader.external_id(i));
+                assert_eq!(r.vector(i), good_reader.vector(i));
+            }
+        };
+
         // Test 1: flip a byte (clamped to file length).
         let flip_at = flip_pos % file_len.max(1);
         let mut corrupt = good_bytes.clone();
         corrupt[flip_at] ^= new_val;
-        // Must not panic.
-        let _ = SegmentReader::from_bytes(corrupt, 1, VerifyMode::Full);
+        if let Ok(r) = SegmentReader::from_bytes(corrupt, 1, VerifyMode::Full) {
+            assert_identical(r);
+        }
 
         // Test 2: truncate.
         let trunc = trunc_len.min(file_len);
         let truncated = good_bytes[..trunc].to_vec();
-        let _ = SegmentReader::from_bytes(truncated, 1, VerifyMode::Full);
+        if let Ok(r) = SegmentReader::from_bytes(truncated, 1, VerifyMode::Full) {
+            assert_identical(r);
+        }
 
         // Test 3: appended garbage (truncated + extra bytes).
         let mut extended = good_bytes.clone();
         extended.push(42);
         extended.push(0xDE);
-        // Should still open successfully or return an error (not panic).
-        let _ = SegmentReader::from_bytes(extended, 1, VerifyMode::Full);
+        if let Ok(r) = SegmentReader::from_bytes(extended, 1, VerifyMode::Full) {
+            assert_identical(r);
+        }
     }
 }
 
@@ -642,4 +705,62 @@ fn test_segment_write_open_timing() {
         "count={count} dim={dim}: write={write_ms}ms open_hdr={open_hdr_ms}ms open_full={open_full_ms}ms first_query={first_query_us}us size={file_size}B ({:.2} MB)",
         file_size as f64 / (1024.0 * 1024.0)
     );
+}
+
+#[test]
+fn test_regression_duplicate_id_state_lookup_positions() {
+    // Regression test for C-bug (a): multiple nodes with the same VectorId in
+    // one segment, with the live one at first, middle, or last position.
+    let dim = 4;
+    let idx = vl_index::ConcurrentHnswIndex::new(
+        dim,
+        Arc::new(L2Distance),
+        HnswConfig::new(4, 16, 16, 42),
+        16,
+    );
+    // Insert VectorId(10) three times (nodes 0, 1, 2), VectorId(20) twice (nodes 3, 4),
+    // and VectorId(30) twice (nodes 5, 6, both dead).
+    idx.insert(VectorId(10), vec![1.0, 0.0, 0.0, 0.0]).unwrap();
+    idx.insert(VectorId(10), vec![2.0, 0.0, 0.0, 0.0]).unwrap();
+    idx.insert(VectorId(10), vec![3.0, 0.0, 0.0, 0.0]).unwrap();
+    idx.insert(VectorId(20), vec![4.0, 0.0, 0.0, 0.0]).unwrap();
+    idx.insert(VectorId(20), vec![5.0, 0.0, 0.0, 0.0]).unwrap();
+    idx.insert(VectorId(30), vec![6.0, 0.0, 0.0, 0.0]).unwrap();
+    idx.insert(VectorId(30), vec![7.0, 0.0, 0.0, 0.0]).unwrap();
+
+    // Case 1: live node at first (0), middle (1), or last (2) of VectorId(10),
+    // and live node at last (4) of VectorId(20), all dead for VectorId(30).
+    for live_10 in [0u32, 1, 2] {
+        let mut alive = vec![0u64; 1];
+        alive[0] |= 1 << live_10; // VectorId(10) live at live_10
+        alive[0] |= 1 << 4; // VectorId(20) live at 4
+        let dir = tmp_dir();
+        let seg_path = dir.path().join("dup.seg");
+        write_segment(&idx, &alive, &[], 1, 1, &seg_path).unwrap();
+        let reader = SegmentReader::open(&seg_path, 1, VerifyMode::Full).unwrap();
+        assert_eq!(reader.state(VectorId(10)), NodeState::Live(live_10));
+        assert_eq!(reader.state(VectorId(20)), NodeState::Live(4));
+        assert_eq!(reader.state(VectorId(30)), NodeState::Deleted);
+    }
+}
+
+#[test]
+fn test_regression_upper_neighbors_layer_above_node_level() {
+    // Regression test for C-bug (b): calling GraphView::neighbors(layer, node)
+    // with layer > node_level(node) must return empty and never read past
+    // the node's upper-layer payload.
+    use vl_index::GraphView;
+    let dim = 4;
+    let idx = build_index(dim, 20);
+    let dir = tmp_dir();
+    let path = write_seg(&idx, dir.path());
+    let reader = SegmentReader::open(&path, 1, VerifyMode::Full).unwrap();
+    let mut nb = Vec::new();
+    for node in 0..reader.count() as u32 {
+        reader.neighbors(10, node, &mut nb);
+        assert!(
+            nb.is_empty(),
+            "neighbors(10, {node}) must be empty when layer > node_level"
+        );
+    }
 }
