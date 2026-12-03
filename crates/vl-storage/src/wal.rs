@@ -907,9 +907,17 @@ mod tests {
             w.append_upsert(1, VectorId(1), &[1.0, 2.0]).unwrap();
             w.close().unwrap();
         }
-        let mut data = std::fs::read(&path).unwrap();
-        data[HEADER_SIZE] ^= 0x01;
-        std::fs::write(&path, &data).unwrap();
+        let data = std::fs::read(&path).unwrap();
+        let rec = &data[HEADER_SIZE..];
+        let stored_crc = u32::from_le_bytes(rec[rec.len() - 4..].try_into().unwrap());
+        let expected_crc = crc32_digest(&rec[..rec.len() - 4]);
+        assert_eq!(
+            stored_crc, expected_crc,
+            "record_crc must cover payload_len as well as payload"
+        );
+        let mut bad = data;
+        bad[HEADER_SIZE] ^= 0x01;
+        std::fs::write(&path, &bad).unwrap();
         assert!(WalReader::replay(&path, 2, DistanceKind::L2, false).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }

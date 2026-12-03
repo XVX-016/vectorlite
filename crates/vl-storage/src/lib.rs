@@ -7,6 +7,9 @@
 compile_error!("VectorLite requires a little-endian target");
 
 pub mod checksum;
+pub mod collection;
+pub mod manifest;
+pub mod segment;
 pub mod wal;
 
 use std::fs::File;

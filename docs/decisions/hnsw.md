@@ -103,3 +103,20 @@ Recall is unchanged within noise across all thread counts.
 | `vectors` (`VectorArena`) | `Box<[UnsafeCell<f32>]>` | Only the single writer thread that uniquely claimed `slot` via `next_id.fetch_add(1, AcqRel)` writes `slot * dim .. (slot + 1) * dim` once before publication. Immutable thereafter. | Writer: `node_meta[slot].published.store(1, Ordering::Release)`. Reader: `node_meta[slot].published.load(Ordering::Acquire) == 1` (or transitive `Acquire` on `entry_point` / neighbor lists, which are only linked after publication). |
 | `upper_layers[slot]` | `OnceLock<UpperLayerStorage>` | Only the single writer thread that claimed `slot` calls `set(...)` once when `level > 0`, before publication. | `OnceLock::set` / `OnceLock::get` internal `Release`/`Acquire` + `node_meta[slot].published.store(1, Ordering::Release)` / `load(Ordering::Acquire)`. |
 | `dim`, `max_elements`, `distance`, `metric`, `kernel`, `config` | Plain values / `Arc<dyn Distance>` / fn pointer | Initialized once in `ConcurrentHnswIndex::new()`; never mutated. | Immutable after construction; safely shared across threads. |
+
+
+## Known Issue: Step 3d Allocation Cost (Deferred)
+
+The O(N)-per-insert allocation cost in `ConcurrentHnswIndex` (Step 3d) is deferred. Phase 4 caps the memtable at ~100k vectors, where a 1-thread build takes ~40 s and scales normally.
+
+## ConcurrentHnswIndex Recall vs. Thread Count (Phase 4)
+
+Measured `ConcurrentHnswIndex::insert_batch_parallel` vs. single-threaded `HnswIndex` (`M=16`, `ef_construction=200`, `ef_search=100`, `k=10`, `Q=100`, averaged over 5 builds per thread count):
+
+| Dataset | `HnswIndex` (ST) | 1T | 2T | 4T | 8T | 32T |
+|---|---|---|---|---|---|---|
+| 10k (`siftsmall`) | 1.0000 | 1.0000 (+0.0000) | 0.9998 (-0.0002) | 0.9998 (-0.0002) | 0.9988 (-0.0012) | 0.9962 (-0.0038) |
+| 100k (`sift`) | 0.9980 | 0.9980 (-0.0000) | 0.9980 (-0.0000) | 0.9990 (+0.0010) | 0.9988 (+0.0008) | 0.9974 (-0.0006) |
+
+- **1-thread parity**: `ConcurrentHnswIndex` on 1 thread matches `HnswIndex` exactly on both 10k and 100k.
+- **Multi-writer memtable impact**: A memtable built by a few concurrent writers (2–8 threads) experiences negligible recall difference (< 0.0015). Higher thread counts (32T) on small datasets (`siftsmall` subsets) exhibit wider variance due to non-deterministic parallel insertion order, justifying the `0.05` tolerance in `concurrent_siftsmall_recall_within_tolerance` (50-run max observed diff: `0.0420`).

@@ -45,8 +45,14 @@ jobs:
       - name: Clippy (deny warnings)
         run: cargo clippy --locked --all-targets -- -D warnings
 
+      - name: Clippy (--all-features, deny warnings)
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+
       - name: Run tests
         run: cargo test --locked --all
+
+      - name: Run tests (--all-features)
+        run: cargo test --locked --all --all-features
 
   # --------------------------------------------------------------- macOS ARM --
   ci-macos:
@@ -99,6 +105,11 @@ jobs:
         env:
           MIRIFLAGS: "-Zmiri-many-seeds=0..16"
         run: cargo +nightly miri test --locked -p vl-index --lib miri_concurrent_smoke_test
+
+      - name: Run Miri on vl-storage segment from_bytes & bounds tests (8 seeds)
+        env:
+          MIRIFLAGS: "-Zmiri-many-seeds=0..8"
+        run: cargo +nightly miri test --locked -p vl-storage --test segment_tests test_node_by_node_equality test_offset_attacks test_misaligned_buffer_error
 
   # --------------------------------------------------------- Full Stress Test --
   stress:
